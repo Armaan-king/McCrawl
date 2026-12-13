@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** part 1 (the core crawler) is done: all 15 steps, 178 tests. Results are [below](#results). The full design is in [`docs/superpowers/specs/2026-11-18-crawl-core-design.md`](docs/superpowers/specs/2026-11-18-crawl-core-design.md), and the step-by-step plan is in [`docs/superpowers/plans/2026-11-18-crawl-core.md`](docs/superpowers/plans/2026-11-18-crawl-core.md).
+> **Status:** part 1 (the core crawler) is done: all 15 steps, 186 tests. Results are [below](#results).
 
 ## How it works
 
@@ -239,7 +239,6 @@ flowchart TD
 src/        the crawler's code, one file per box above
 tests/      the tests, one file per code file
 seeds/      the starting sites for the real crawl
-docs/       the full design and the step-by-step plan
 ```
 
 ## Running the tests

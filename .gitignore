@@ -11,3 +11,6 @@ __pycache__/
 data/
 output/
 *.log
+
+# Design notes and plans: kept locally, not in the repo
+/docs/

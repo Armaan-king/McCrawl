@@ -217,9 +217,9 @@
       - **Ctrl-C** during the first run: it stops early and the rest are skipped.
 - `README.md`: project overview with Mermaid diagrams (crawl pipeline, per-host frontier state machine, politeness formula, dedup layers, roadmap, sub-project 1 build order), then **Results** (bench table with Little's law and the politeness limit, the two profiling fixes before/after, the real crawl's numbers, the pooling bug and the open timeout issue) and **Using it** (`crawl`, `mockweb`, `bench`, `warc_check.py`, outputs, Ctrl-C). Mirrors: spec §2 and §4–§6, plan task list, step 14 and 15 as-built notes.
 - `seeds/technical.txt`: the seed list for the real crawl: 163 URLs on 160 hosts in 8 `#` groups (language and platform docs; systems, OS and networking; databases and storage; distributed systems and infrastructure; company engineering blogs; individual experts; machine learning; web and security). Picked for depth, plain HTML, open robots.txt and no paywall; GitHub, X/Twitter, Reddit, Medium-only blogs, Stack Overflow, Wikipedia and arXiv left out on purpose. Read by: `mccrawl crawl --seeds` (`crawler::parse_seeds`).
-- `.gitignore`: ignores `/target`, `/.cargo/`, local envs, secrets, crawl output (`data/`, `output/`) and `*.log`.
+- `.gitignore`: ignores `/target`, `/.cargo/`, local envs, secrets, crawl output (`data/`, `output/`), `*.log` and `/docs/` (design notes stay local; the README doesn't link them).
 - `CLAUDE.md`: workflow rules for Claude Code (WSL terminal, STATE.md-first workflow).
 - `AGENTS.md`: same rules for non-Claude agents (Codex etc.); mirror rule changes into `CLAUDE.md`.
 - `STATE.md`: this file, the knowledge graph.
-- `docs/superpowers/specs/2026-11-18-crawl-core-design.md`: design for sub-project 1 (crawl core) plus the 5-sub-project roadmap, synced with the plan's refinements.
-- `docs/superpowers/plans/2026-11-18-crawl-core.md`: the 15-task implementation plan, with tests and interfaces per task. The source of truth for build order.
+- `docs/superpowers/specs/2026-11-18-crawl-core-design.md` (local only: `docs/` is gitignored since 2026-12-14, at the user's request): design for sub-project 1 (crawl core) plus the 5-sub-project roadmap, synced with the plan's refinements.
+- `docs/superpowers/plans/2026-11-18-crawl-core.md` (local only): the 15-task implementation plan, with tests and interfaces per task. The source of truth for build order.
