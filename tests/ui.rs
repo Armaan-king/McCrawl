@@ -66,6 +66,7 @@ fn sample() -> Progress {
             ..Default::default()
         },
         stopping: false,
+        paused: false,
         saving: false,
     }
 }
@@ -204,6 +205,28 @@ fn stopping_and_saving_say_so() {
 }
 
 #[test]
+fn a_network_outage_says_paused() {
+    let d = Dashboard::new(plain(), "crawling", 30_000, 512);
+    let mut p = Progress {
+        paused: true,
+        ..sample()
+    };
+    let panel = d.panel(&p, None);
+    assert_eq!(panel[0], spread("⠋ paused", "network down · retrying"));
+    assert_eq!(panel.last().unwrap(), &spread("", "ctrl-c to stop"));
+    assert!(d.line(&p).starts_with("⠋ paused 41% "), "{}", d.line(&p));
+    assert!(d.plain(&p).ends_with("  paused: network down"));
+    // Stopping and saving say more than paused.
+    p.stopping = true;
+    assert!(d.panel(&p, None)[0].starts_with("  ⠋ stopping"));
+    assert!(d.line(&p).starts_with("⠋ stopping "));
+    assert!(d.plain(&p).ends_with("  stopping"));
+    p.saving = true;
+    assert!(d.panel(&p, None)[0].starts_with("  ⠋ saving"));
+    assert!(d.plain(&p).ends_with("  saving"));
+}
+
+#[test]
 fn the_rate_graph_takes_a_sample_every_2_s_and_keeps_the_last_24() {
     let mut d = Dashboard::new(plain(), "crawling", 1 << 40, 8);
     let at = |s: f64, pages: u64| Progress {
@@ -273,6 +296,7 @@ fn no_numbers_break_the_panel_width() {
             dropped_dead: u64::MAX,
         },
         stopping: false,
+        paused: false,
         saving: false,
     };
     let start = Progress {
@@ -281,16 +305,18 @@ fn no_numbers_break_the_panel_width() {
     };
     // 3 s gives the highest rate; 10^9 s the longest clock.
     let cases = [
-        (false, false, 3.0),
-        (true, false, 3.0),
-        (true, true, 3.0),
-        (false, false, 1e9),
+        (false, false, false, 3.0),
+        (true, false, false, 3.0),
+        (true, true, false, 3.0),
+        (false, false, true, 3.0),
+        (false, false, false, 1e9),
     ];
     for (budget, slots) in [(0, 0), (1, 1), (u64::MAX, usize::MAX)] {
-        for (stopping, saving, at) in cases {
+        for (stopping, saving, paused, at) in cases {
             let p = Progress {
                 stopping,
                 saving,
+                paused,
                 elapsed: secs(at),
                 ..max.clone()
             };

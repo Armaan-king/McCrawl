@@ -177,6 +177,7 @@ fn help_lists_every_command_and_flag() {
         "--concurrency",
         "--per-host-cap",
         "--min-delay-ms",
+        "--max-rate",
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
@@ -201,7 +202,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         mccrawl(&args)
     };
     // Usage errors: clap's exit code 2.
-    let usage: [&[&str]; 9] = [
+    let usage: [&[&str]; 14] = [
         &[],
         &["--contact", CONTACT, "--budget", "0"],
         &["--contact", CONTACT, "--budget", "-1"],
@@ -209,6 +210,11 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--contact", CONTACT, "--concurrency", "0"],
         &["--contact", CONTACT, "--per-host-cap", "0"],
         &["--contact", CONTACT, "--min-delay-ms", "86400001"],
+        &["--contact", CONTACT, "--max-rate", "0"],
+        &["--contact", CONTACT, "--max-rate", "-5"],
+        &["--contact", CONTACT, "--max-rate", "1000001"],
+        &["--contact", CONTACT, "--max-rate", "NaN"],
+        &["--contact", CONTACT, "--max-rate", "fast"],
         &["--contact", CONTACT, "--theme", "neon"],
         &["--contact", CONTACT, "--bogus"],
     ];
@@ -284,6 +290,8 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
         "7",
         "--per-host-cap",
         "9",
+        "--max-rate",
+        "1000",
     ];
     let o = mccrawl(&args);
     let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
@@ -330,6 +338,7 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
         (&Value::from(7), &Value::from(9))
     );
     assert_eq!(config["min_delay_secs"], 0.0);
+    assert_eq!(config["max_rate"], 1000.0);
     let rows = std::fs::read_to_string(out.join("pages.jsonl")).unwrap();
     assert_eq!(rows.lines().count(), 3);
 

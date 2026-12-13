@@ -72,6 +72,19 @@ struct CrawlArgs {
     /// Least time between two requests to one host, in ms (at most a day)
     #[arg(long, default_value_t = 1000, value_parser = value_parser!(u64).range(..=86_400_000))]
     min_delay_ms: u64,
+    /// Most fetches started per second, each a new connection [default: no limit]
+    #[arg(long, value_parser = rate)]
+    max_rate: Option<f64>,
+}
+
+// -----------------------------------------------------------------------------
+
+/// `--max-rate`: a number of fetches a second, from 0.001 to a million.
+fn rate(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(r) if (0.001..=1e6).contains(&r) => Ok(r),
+        _ => Err("expected a number of fetches a second, from 0.001 to 1000000".into()),
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -201,6 +214,7 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         concurrency: a.concurrency as usize,
         per_host_cap: a.per_host_cap,
         min_delay: Duration::from_millis(a.min_delay_ms),
+        max_rate: a.max_rate,
         user_agent,
         ..CrawlConfig::new(seeds, out.clone())
     };

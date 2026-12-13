@@ -228,6 +228,16 @@ fn base_delay(cfg: &FrontierConfig, crawl_delay: Duration, elapsed: Duration) ->
 
 // -----------------------------------------------------------------------------
 
+/// The wait after a page: `max(base, min(base × backoff, max_backoff))`. The cap only limits the
+/// backoff's extra wait; the site's own Crawl-delay is always honored in full.
+fn host_delay(cfg: &FrontierConfig, h: &Host, elapsed: Duration) -> Duration {
+    let crawl_delay = h.robots.as_ref().and_then(|(r, _)| r.crawl_delay());
+    let base = base_delay(cfg, crawl_delay.unwrap_or_default(), elapsed);
+    base.max((base * h.backoff).min(cfg.max_backoff))
+}
+
+// -----------------------------------------------------------------------------
+
 pub struct Frontier {
     cfg: FrontierConfig,
     hosts: Vec<Host>,
@@ -352,11 +362,31 @@ impl Frontier {
             self.stats.dropped_dead += h.kill();
             return;
         }
-        let crawl_delay = h.robots.as_ref().and_then(|(r, _)| r.crawl_delay());
-        let base = base_delay(&self.cfg, crawl_delay.unwrap_or_default(), elapsed);
-        let delay = base.max((base * h.backoff).min(self.cfg.max_backoff));
         let retry_after = retry_after.unwrap_or_default().min(MAX_RETRY_AFTER);
-        h.next_allowed = now + delay.max(retry_after);
+        h.next_allowed = now + host_delay(&self.cfg, h, elapsed).max(retry_after);
+        self.schedule(host);
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// Gives back a job the crawler abandoned because its own network was down: no failure,
+    /// backoff or robots attempt is counted, and a page goes back in the queue without counting
+    /// toward the per-host cap. `entry` is the page job's URL, or `None` for robots.txt. The
+    /// host's usual delay still applies before it is contacted again.
+    pub fn release(&mut self, host: HostId, entry: Option<UrlEntry>, now: Instant) {
+        self.in_flight -= 1;
+        let h = &mut self.hosts[host as usize];
+        h.in_flight = false;
+        h.next_allowed = now + host_delay(&self.cfg, h, Duration::ZERO);
+        if let Some(entry) = entry {
+            h.fetched -= 1;
+            self.seq += 1;
+            h.queue.push(Queued {
+                priority: entry.priority,
+                seq: self.seq,
+                entry,
+            });
+        }
         self.schedule(host);
     }
 

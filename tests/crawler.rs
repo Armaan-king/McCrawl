@@ -174,9 +174,31 @@ struct Site {
     port: u16,
     log: Log,
     max_active: Arc<AtomicUsize>,
+    app: Router,
+    server: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Site {
+    /// Takes the site off the network, as if the connection had dropped: connecting to its port
+    /// is refused until `up`. Requests already being answered still finish.
+    async fn down(&self) {
+        let server = self.server.lock().unwrap().take();
+        if let Some(server) = server {
+            server.abort();
+            let _ = server.await; // the listener is closed once the task is gone
+        }
+    }
+
+    /// Back on the network, on the same port.
+    async fn up(&self) {
+        let listener = TcpListener::bind(("127.0.0.1", self.port)).await.unwrap();
+        let app = self.app.clone();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        *self.server.lock().unwrap() = Some(server);
+    }
+
     fn url(&self, host: &str, path: &str) -> Url {
         Url::parse(&format!("http://{host}:{}{path}", self.port)).unwrap()
     }
@@ -261,11 +283,18 @@ async fn serve(route: impl Fn(&str, &str, usize) -> Reply + Send + Sync + 'stati
                 .into_response()
         }
     });
-    tokio::spawn(async move { axum::serve(listener, app).await });
+    let server = tokio::spawn({
+        let app = app.clone();
+        async move {
+            let _ = axum::serve(listener, app).await;
+        }
+    });
     Site {
         port,
         log,
         max_active,
+        app,
+        server: Mutex::new(Some(server)),
     }
 }
 
@@ -920,6 +949,13 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
             },
         ),
         (
+            "outage_pause",
+            CrawlConfig {
+                outage_pause: past_day,
+                ..base()
+            },
+        ),
+        (
             "user agent",
             CrawlConfig {
                 user_agent: "bad\nagent".into(),
@@ -927,6 +963,14 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
             },
         ),
     ];
+    let mut bad = Vec::from(bad);
+    for rate in [0.0, 0.000_9, -1.0, 1e6 + 1.0, f64::NAN, f64::INFINITY] {
+        let cfg = CrawlConfig {
+            max_rate: Some(rate),
+            ..base()
+        };
+        bad.push(("max_rate", cfg));
+    }
     for (what, cfg) in bad {
         assert!(crawl(cfg).await.is_err(), "{what} accepted");
         assert!(!out.exists(), "{what}: created the output directory");
@@ -939,6 +983,8 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
         min_delay: day,
         robots_retry: day,
         grace: day,
+        outage_pause: day,
+        max_rate: Some(1e6),
         ..base()
     };
     let r = crawl(edge).await.unwrap();
@@ -1053,4 +1099,228 @@ fn the_user_agent_needs_a_contact_site_owners_can_use() {
     for contact in bad {
         assert!(user_agent(contact).is_err(), "{contact:?} accepted");
     }
+}
+
+/// 60 hosts, one page each, robots.txt answering 404 at once.
+fn one_page_hosts(n: usize) -> (Vec<String>, impl Fn(&str, &str, usize) -> Reply) {
+    let names = (0..n).map(|i| format!("h{i}.test")).collect();
+    let route = |_: &str, path: &str, _: usize| match path {
+        "/robots.txt" => Reply::new(404),
+        _ => Reply::html("leaf"),
+    };
+    (names, route)
+}
+
+/// Waits until the site has served `n` requests.
+async fn served(site: &Site, n: usize) {
+    let t = Instant::now();
+    while site.requests() < n {
+        assert!(t.elapsed() < LIMIT, "only {} requests", site.requests());
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_outage_pauses_the_crawl_at_no_cost() {
+    let (names, route) = one_page_hosts(60);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let site = serve(route).await;
+    let out = out_dir("outage");
+    let (tx, all) = progress();
+    let cfg = CrawlConfig {
+        // Each host's page waits 300 ms after its robots.txt: time to take the site down.
+        min_delay: Duration::from_millis(300),
+        outage_pause: Duration::from_millis(50),
+        progress: Some(tx),
+        ..config(
+            names.iter().map(|h| site.url(h, "/")).collect(),
+            &out,
+            site.resolve(&names),
+        )
+    };
+    let crawl = tokio::spawn(crawl(cfg));
+    // Every robots.txt answered, then the network goes for 900 ms, before any page is asked for.
+    served(&site, 60).await;
+    site.down().await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    site.up().await;
+    let r = crawl.await.unwrap().unwrap();
+
+    assert_eq!((r.outages, r.pages, r.frontier.dead_hosts), (1, 60, 0));
+    // Only the 16 failures that revealed the outage count (each retried once it was over); any
+    // fetch still running when it was noticed was excused.
+    assert_eq!(r.errors, BTreeMap::from([("connect", 16 + r.excused)]));
+    assert_eq!(r.retries, 16);
+    // Paused from ~300 ms (the first page fetches) until a probe connected after the 900 ms.
+    assert!(
+        (0.5..5.0).contains(&r.outage_secs),
+        "{} s paused",
+        r.outage_secs
+    );
+    // Every page fetched once with success; the probes sent no request at all.
+    let rows = rows(&out);
+    let ok = rows.iter().filter(|r| r["status"] == 200).count();
+    assert_eq!((ok, rows.len() as u64), (60, 60 + 16 + r.excused));
+    assert_eq!(site.requests(), 60 + 60);
+    // The live display said so while it lasted.
+    let all = snapshots(all).await;
+    assert!(all.iter().any(|p| p.paused), "never shown as paused");
+    assert!(!all.last().unwrap().paused);
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_network_that_never_comes_back_still_ends_the_crawl() {
+    let (names, route) = one_page_hosts(20);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let site = serve(route).await;
+    let out = out_dir("outage-forever");
+    let cfg = CrawlConfig {
+        min_delay: Duration::from_millis(300),
+        // Probes at 5, 10, 20, 40 and then every 80 ms: 12 failures give up after ~0.7 s.
+        outage_pause: Duration::from_millis(5),
+        // Exactly the 3 attempts of each of the 20 pages that count.
+        budget: 60,
+        ..config(
+            names.iter().map(|h| site.url(h, "/")).collect(),
+            &out,
+            site.resolve(&names),
+        )
+    };
+    let crawl = tokio::spawn(crawl(cfg));
+    served(&site, 20).await;
+    site.down().await;
+    let r = crawl.await.unwrap().unwrap();
+    // Each give-up lets 16 more failures count, until every page has used up its 2 retries.
+    // By then every host is waiting, so all their fetches start at once: 16 reveal the next
+    // outage and the rest are excused, which costs no budget and no retry.
+    assert_eq!(r.pages, 0);
+    assert!(r.outages >= 2 && r.excused >= 1, "{r:?}");
+    let counted = r.errors["connect"] - r.excused;
+    assert_eq!(counted, 20 * 3, "{r:?}");
+    assert_eq!(r.retries, 20 * 2, "{r:?}");
+    assert!(r.outage_secs > 0.5, "{r:?}");
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn max_rate_spaces_out_the_fetches() {
+    let (names, route) = one_page_hosts(30);
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let site = serve(route).await;
+    let out = out_dir("rate");
+    let cfg = CrawlConfig {
+        max_rate: Some(50.0),
+        ..config(
+            names.iter().map(|h| site.url(h, "/")).collect(),
+            &out,
+            site.resolve(&names),
+        )
+    };
+    let r = crawl(cfg).await.unwrap();
+    assert_eq!((r.pages, r.robots_fetches), (30, 30));
+    // 60 fetches at 50 a second start 20 ms apart, though 64 slots were free. They are timed
+    // at the server, where a busy machine can delay one arrival a little, so every 5 gaps are
+    // checked together: 100 ms, less slack.
+    let mut at: Vec<Instant> = site.log.lock().unwrap().iter().map(|e| e.2).collect();
+    at.sort();
+    for w in at.windows(6) {
+        let span = w[5] - w[0];
+        assert!(span >= Duration::from_millis(70), "5 fetches in {span:?}");
+    }
+    assert!(r.wall_secs >= 59.0 * 0.02, "{}", r.wall_secs);
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sites_that_never_answer_are_not_an_outage() {
+    // 30 hosts on a port nobody listens on: 90 robots.txt failures, nearly all in a row. Only
+    // page failures can reveal an outage, so the one live host is crawled without a pause.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = closed.local_addr().unwrap();
+    drop(closed);
+    let site = serve(|_, path, _| match path {
+        "/robots.txt" => Reply::new(404),
+        _ => Reply::html("leaf"),
+    })
+    .await;
+    let mut resolve = site.resolve(&["live.test"]);
+    let mut seeds = vec![site.url("live.test", "/")];
+    for i in 0..30 {
+        let host = format!("dead{i}.test");
+        resolve.push((host.clone(), dead_addr));
+        // The fetcher takes the port from the URL, as reqwest does with its DNS overrides.
+        seeds.push(Url::parse(&format!("http://{host}:{}/", dead_addr.port())).unwrap());
+    }
+    let out = out_dir("dead-sites");
+    let cfg = CrawlConfig {
+        outage_pause: Duration::from_secs(60),
+        ..config(seeds, &out, resolve)
+    };
+    let r = crawl(cfg).await.unwrap();
+    assert_eq!((r.outages, r.excused, r.pages), (0, 0, 1), "{r:?}");
+    assert_eq!((r.robots_fetches, r.frontier.dead_hosts), (1 + 30 * 3, 30));
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fetches_running_when_an_outage_is_noticed_are_given_back() {
+    // 30 hosts whose pages answer 503 once (so the next fetch of each is a retry, 600 ms later
+    // with the backoff), and slow.test, whose robots.txt answers after 1.2 s with a redirect
+    // to a port nobody listens on.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let site = serve(move |host, path, n| match path {
+        "/robots.txt" if host.starts_with("slow.test") => Reply::new(301)
+            .header(
+                "location",
+                format!("http://slow.test:{dead_port}/robots.txt"),
+            )
+            .delay(Duration::from_millis(1200)),
+        "/robots.txt" => Reply::new(404),
+        _ if n == 0 => Reply::new(503),
+        _ => Reply::html("leaf"),
+    })
+    .await;
+    let (names, _) = one_page_hosts(30);
+    let mut names: Vec<&str> = names.iter().map(String::as_str).collect();
+    names.push("slow.test");
+    let out = out_dir("outage-running");
+    let cfg = CrawlConfig {
+        min_delay: Duration::from_millis(300),
+        outage_pause: Duration::from_millis(50),
+        robots_retry: Duration::from_millis(50),
+        ..config(
+            names.iter().map(|h| site.url(h, "/")).collect(),
+            &out,
+            site.resolve(&names),
+        )
+    };
+    let crawl = tokio::spawn(crawl(cfg));
+    // 31 robots.txt requests and 30 first page requests (the 503s), then the network goes.
+    // The retries fail from ~0.9 s, revealing the outage while slow.test's robots.txt fetch
+    // is still running; it fails at ~1.2 s and is given back.
+    served(&site, 61).await;
+    site.down().await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    site.up().await;
+    let r = crawl.await.unwrap().unwrap();
+
+    assert_eq!(r.outages, 1, "{r:?}");
+    // Page fetches still running were excused too (how many depends on timing).
+    let pages_excused = r.errors["connect"] - 16;
+    assert_eq!(
+        r.excused,
+        pages_excused + 1,
+        "slow.test's robots.txt: {r:?}"
+    );
+    // Retries started, those given back not counted: the 16 that failed, then all 30 again.
+    assert_eq!(r.retries, 16 + 30, "{r:?}");
+    assert_eq!(r.status.get(&200), Some(&30));
+    // slow.test: the attempt caught in the outage didn't count, so 3 more were made before
+    // the host was given up.
+    assert_eq!(site.hits("slow.test", "/robots.txt"), 1 + 3);
+    assert_eq!(r.frontier.dead_hosts, 1);
+    std::fs::remove_dir_all(&out).ok();
 }

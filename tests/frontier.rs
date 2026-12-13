@@ -286,6 +286,65 @@ fn robots_unreachable_retries_with_backoff_then_gives_up() {
     assert_eq!(f.stats().dropped_dead, 1);
 }
 
+#[test]
+fn a_released_job_costs_its_host_nothing() {
+    // Pages: 3 failures in a row, then 10 fetches given back (the crawler's network was down).
+    // The 4th real failure leaves the host alive and the 5th kills it; the cap never noticed
+    // the 10.
+    let t0 = Instant::now();
+    let mut f = Frontier::new(FrontierConfig {
+        per_host_cap: 5,
+        ..cfg()
+    });
+    f.push(e("https://a.com/0", 0), t0);
+    let h = allow(&mut f, t0);
+    let mut t = t0;
+    for _ in 0..3 {
+        t += s(1);
+        let Job::Page { entry, .. } = job(&mut f, t) else {
+            panic!()
+        };
+        f.complete_page(h, Outcome::NetworkError, t);
+        f.requeue(entry, t);
+    }
+    for _ in 0..10 {
+        t += s(1);
+        let Job::Page { host, entry } = job(&mut f, t) else {
+            panic!()
+        };
+        assert_eq!(entry.url.as_str(), "https://a.com/0");
+        f.release(host, Some(entry), t);
+        // The host's usual delay still applies.
+        assert!(matches!(f.next(t), Next::WaitUntil(x) if x == t + s(1)));
+    }
+    assert_eq!(f.stats().queued, 1);
+    t += s(1);
+    let Job::Page { entry, .. } = job(&mut f, t) else {
+        panic!()
+    };
+    f.complete_page(h, Outcome::NetworkError, t);
+    assert_eq!(f.stats().dead_hosts, 0, "3 + 1 failures");
+    f.requeue(entry, t);
+    fetch_once(&mut f, h, &mut t, Outcome::NetworkError);
+    assert_eq!((f.stats().dead_hosts, f.stats().dropped_cap), (1, 0));
+
+    // robots.txt: given back more often than the 3 attempts allowed, and still asked for.
+    let mut f = Frontier::new(cfg());
+    f.push(e("https://b.com/1", 0), t0);
+    let mut t = t0;
+    for _ in 0..5 {
+        let Job::Robots { host, .. } = job(&mut f, t) else {
+            panic!("expected robots")
+        };
+        f.release(host, None, t);
+        assert!(matches!(f.next(t), Next::WaitUntil(x) if x == t + s(1)));
+        t += s(1);
+    }
+    allow(&mut f, t);
+    assert_eq!(page_url(job(&mut f, t + s(1))), "https://b.com/1");
+    assert_eq!(f.stats().dead_hosts, 0);
+}
+
 // ---------- edge cases ----------
 
 #[test]

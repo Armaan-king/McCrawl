@@ -146,9 +146,12 @@ fn live_readers_track_this_process() {
     let rss1 = peak_rss_mb().unwrap();
     assert!(rss1 >= rss0 + 60.0, "{rss0} -> {rss1}");
     drop(big);
+    // A high-water mark stays up after the memory is freed (VmRSS would fall by 64 MiB). Newer
+    // kernels (seen on 7.3) count RSS per CPU, so VmHWM can dip by ~150 kB after a free: allow 1 MiB.
+    let rss2 = peak_rss_mb().unwrap();
     assert!(
-        peak_rss_mb().unwrap() >= rss1,
-        "a high-water mark never goes down"
+        rss2 >= rss1 - 1.0,
+        "the high-water mark fell: {rss1} -> {rss2}"
     );
 
     // ...and 300 ms of CPU work.
@@ -188,6 +191,7 @@ fn report_carries_every_count() {
     t.errors.insert("connect", 1);
     (t.retries, t.redirects, t.non_html, t.robots_fetches) = (3, 4, 5, 6);
     t.idle_slot = ms(1500);
+    (t.outages, t.outage, t.excused) = (2, ms(2500), 14);
     let f = FrontierStats {
         hosts: 7,
         dead_hosts: 1,
@@ -218,6 +222,7 @@ fn report_carries_every_count() {
         (3, 4, 5, 6)
     );
     assert_eq!(r.idle_slot_secs, 1.5);
+    assert_eq!((r.outages, r.outage_secs, r.excused), (2, 2.5, 14));
     assert!(r.cpu_secs.is_some() && r.peak_rss_mb.is_some());
 
     let j = serde_json::to_value(&r).unwrap();
@@ -230,6 +235,9 @@ fn report_carries_every_count() {
         "latency_p50_ms",
         "latency_p99_ms",
         "non_html",
+        "outage_secs",
+        "outages",
+        "excused",
         "pages",
         "pages_per_sec",
         "peak_rss_mb",
@@ -318,7 +326,7 @@ fn progress_snapshot_has_every_count_and_only_recent_latencies() {
         queued: 456,
         ..Default::default()
     };
-    let p = t.progress(ms(1500), 7, f, true);
+    let p = t.progress(ms(1500), 7, f, true, true);
     assert_eq!(
         (
             p.elapsed,
@@ -327,9 +335,10 @@ fn progress_snapshot_has_every_count_and_only_recent_latencies() {
             p.bytes,
             p.retries,
             p.in_flight,
-            p.stopping
+            p.stopping,
+            p.paused
         ),
-        (ms(1500), 2000, 5, 976 + 2048, 4, 7, true)
+        (ms(1500), 2000, 5, 976 + 2048, 4, 7, true, true)
     );
     assert_eq!(p.status, BTreeMap::from([(200, 976 + 512), (404, 512)]));
     // Only the crawler's last snapshot is marked saving.
@@ -354,12 +363,12 @@ fn progress_snapshot_has_every_count_and_only_recent_latencies() {
     let mut few = Tally::default();
     few.page(200, 0, ms(9));
     few.page(200, 0, ms(5));
-    let p = few.progress(ms(1), 0, FrontierStats::default(), false);
+    let p = few.progress(ms(1), 0, FrontierStats::default(), false, false);
     assert_eq!(
-        (p.recent_p50_ms, p.recent_p99_ms, p.stopping),
-        (5, 9, false)
+        (p.recent_p50_ms, p.recent_p99_ms, p.stopping, p.paused),
+        (5, 9, false, false)
     );
-    let p = Tally::default().progress(Duration::ZERO, 0, FrontierStats::default(), false);
+    let p = Tally::default().progress(Duration::ZERO, 0, FrontierStats::default(), false, false);
     assert_eq!(
         (p.pages, p.errors, p.recent_p50_ms, p.recent_p99_ms),
         (0, 0, 0, 0)

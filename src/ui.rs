@@ -508,6 +508,9 @@ impl Dashboard {
                 left,
                 k.label(&format!("finishing {} {noun}", count(p.in_flight as u64))),
             )
+        } else if p.paused {
+            let left = format!("{} {}", k.warn(&self.spin()), k.warn("paused"));
+            (left, k.label("network down · retrying"))
         } else {
             let left = format!("{} {}", k.accent(&self.spin()), k.accent(&self.title));
             (left, k.value(&clock(p.elapsed)))
@@ -605,15 +608,16 @@ impl Dashboard {
     pub fn line(&self, p: &Progress) -> String {
         let k = &self.k;
         let frac = ratio(done(p), self.budget);
-        let spin = if p.stopping && !p.saving {
+        let spin = if (p.stopping || p.paused) && !p.saving {
             k.warn(&self.spin())
         } else {
             k.accent(&self.spin())
         };
-        let state = match (p.saving, p.stopping) {
-            (true, _) => k.accent("saving "),
-            (false, true) => k.warn("stopping "),
-            (false, false) => String::new(),
+        let state = match (p.saving, p.stopping, p.paused) {
+            (true, _, _) => k.accent("saving "),
+            (false, true, _) => k.warn("stopping "),
+            (false, false, true) => k.warn("paused "),
+            (false, false, false) => String::new(),
         };
         format!(
             "{spin} {state}{} {} {} {}",
@@ -647,10 +651,11 @@ impl Dashboard {
             f.queued,
             f.hosts,
             f.dead_hosts,
-            match (p.saving, p.stopping) {
-                (true, _) => "  saving",
-                (false, true) => "  stopping",
-                (false, false) => "",
+            match (p.saving, p.stopping, p.paused) {
+                (true, _, _) => "  saving",
+                (false, true, _) => "  stopping",
+                (false, false, true) => "  paused: network down",
+                (false, false, false) => "",
             }
         )
     }

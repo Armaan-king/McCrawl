@@ -15,6 +15,7 @@ use crate::{
     urlnorm::{host_key, normalize},
 };
 use std::{
+    collections::VecDeque,
     fs::OpenOptions,
     future::Future,
     io::Write,
@@ -28,8 +29,9 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
+    net::TcpStream,
     sync::{mpsc, watch},
-    task::JoinSet,
+    task::{JoinHandle, JoinSet},
     time::{MissedTickBehavior, sleep_until},
 };
 use url::Url;
@@ -50,6 +52,17 @@ const MAX_BACKOFF: Duration = Duration::from_secs(600);
 const CHANNEL: usize = 1024;
 /// Upper limit for every configured duration, which keeps `Instant` math from overflowing.
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+/// Page fetches in a row failing with no response at all before the network counts as down.
+const OUTAGE_STREAK: u32 = 16;
+/// The pause between probes of a network that is down doubles up to this, or to 16 times the
+/// first pause if that is less.
+const MAX_OUTAGE_PAUSE: Duration = Duration::from_secs(30);
+/// After this many failed probes in a row, fetching resumes anyway (~4.5 min with the default
+/// 2 s first pause): the hosts probed may have died while the network works. If it really is
+/// still down, the next `OUTAGE_STREAK` failures pause it again.
+const OUTAGE_GIVE_UP: u32 = 12;
+/// Hosts that answered lately, which a probe tries to connect to.
+const PROBE_HOSTS: usize = 8;
 
 #[derive(Clone, Debug)]
 pub struct CrawlConfig {
@@ -77,6 +90,11 @@ pub struct CrawlConfig {
     pub grace: Duration,
     /// Start a new WARC file once the current one reaches this many (compressed) bytes.
     pub warc_rotate_at: u64,
+    /// At most this many fetches start per second (robots.txt included), evenly spaced. Each
+    /// fetch is a new connection, and a home router drops out when they come too fast.
+    pub max_rate: Option<f64>,
+    /// While the network is down, the first wait before probing it; it doubles each failed round.
+    pub outage_pause: Duration,
 }
 
 // -----------------------------------------------------------------------------
@@ -100,6 +118,8 @@ impl CrawlConfig {
             progress: None,
             grace: Duration::from_secs(10),
             warc_rotate_at: 1 << 30,
+            max_rate: None,
+            outage_pause: Duration::from_secs(2),
         }
     }
 }
@@ -139,8 +159,11 @@ struct Meta {
 enum Done {
     Robots {
         host: HostId,
-        rules: RobotsRules,
-        elapsed: Duration,
+        url: Url,
+        /// The rules and the response time, or the fetch error.
+        result: Result<(RobotsRules, Duration), FetchError>,
+        /// `NetWatch::outages` when it started.
+        started: u32,
     },
     Page {
         host: HostId,
@@ -148,7 +171,169 @@ enum Done {
         result: Result<Meta, FetchError>,
         /// Sent to the parse pool, which answers with one links message.
         parsing: bool,
+        started: u32,
     },
+}
+
+// -----------------------------------------------------------------------------
+
+/// Tells this machine's network being down from a site being down: `OUTAGE_STREAK` page
+/// fetches in a row failing with no response at all, which a working network never shows
+/// (pages are only fetched from hosts whose robots.txt answered). No fetch starts while it is
+/// down. After `outage_pause`, a probe opens a TCP connection to a few hosts that answered
+/// lately, which sends no request to anyone; each probe that fails doubles the pause. The
+/// network is back when a probe connects or any fetch gets an answer, and fetching resumes
+/// anyway after `OUTAGE_GIVE_UP` failed probes. Fetches that were running when the outage was
+/// noticed are given back to the frontier at no cost (`excused`); the ones that revealed it
+/// count as usual, so a crawl whose sites really are all dead still ends.
+struct NetWatch {
+    first_pause: Duration,
+    /// Page fetches in a row with no response.
+    streak: u32,
+    /// Outages noticed so far. A fetch that started before the latest one was caught in it.
+    outages: u32,
+    /// When the current outage was noticed; `None` while the network works.
+    down_since: Option<Instant>,
+    pause: Duration,
+    probe_at: Instant,
+    /// Probes that failed in this outage.
+    failed_probes: u32,
+    /// (host, port) of hosts that answered lately, newest last.
+    recent: VecDeque<(String, u16)>,
+}
+
+// -----------------------------------------------------------------------------
+
+impl NetWatch {
+    fn new(first_pause: Duration, now: Instant) -> Self {
+        Self {
+            first_pause,
+            streak: 0,
+            outages: 0,
+            down_since: None,
+            pause: first_pause,
+            probe_at: now,
+            failed_probes: 0,
+            recent: VecDeque::new(),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+
+    fn down(&self) -> bool {
+        self.down_since.is_some()
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// A fetch finished. `answered`: anything came back (an HTTP status, or bytes that failed
+    /// to decode). `started` is `outages` when it began. Returns true if it failed only because
+    /// the network was down: it is excused.
+    fn finish(
+        &mut self,
+        started: u32,
+        answered: bool,
+        page: bool,
+        now: Instant,
+        tally: &mut Tally,
+    ) -> bool {
+        if answered {
+            self.up(now, tally);
+            return false;
+        }
+        let excused = started < self.outages;
+        // robots.txt errors don't count: a host never reached before may simply not exist.
+        self.streak += u32::from(page && !excused);
+        if !self.down() && self.streak >= OUTAGE_STREAK {
+            self.outages += 1;
+            tally.outages += 1;
+            self.down_since = Some(now);
+            self.pause = self.first_pause;
+            self.probe_at = now + self.pause;
+            self.failed_probes = 0;
+        }
+        excused
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// Remember a host that answered, for probes. Page answers push out older entries; a
+    /// robots.txt answer only fills a free place, as a host that answered nothing else may be
+    /// on its way out. Pages are only fetched from hosts whose robots.txt answered, so there is
+    /// always a host to probe.
+    fn answered_by(&mut self, url: &Url, page: bool) {
+        let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+            return;
+        };
+        if !page && self.recent.len() == PROBE_HOSTS {
+            return;
+        }
+        self.recent
+            .retain(|(h, p)| (h.as_str(), *p) != (host, port));
+        if self.recent.len() == PROBE_HOSTS {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((host.to_owned(), port));
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// A probe's result: back up, or wait twice as long before the next one.
+    fn probed(&mut self, connected: bool, now: Instant, tally: &mut Tally) {
+        if !self.down() {
+            return;
+        }
+        self.failed_probes += u32::from(!connected);
+        if connected || self.failed_probes >= OUTAGE_GIVE_UP {
+            self.up(now, tally);
+        } else {
+            let cap = MAX_OUTAGE_PAUSE.min(self.first_pause * 16);
+            self.pause = (self.pause * 2).min(cap);
+            self.probe_at = now + self.pause;
+        }
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// The network works: end the outage, if there is one.
+    fn up(&mut self, now: Instant, tally: &mut Tally) {
+        self.streak = 0;
+        if let Some(since) = self.down_since.take() {
+            tally.outage += now - since;
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// True if a TCP connection opens to any of `hosts` within 5 s. No request is sent. A DNS
+/// override (`resolve`) gives the IP address and the URL the port, as in the fetcher.
+async fn reachable(hosts: Vec<(String, u16)>, resolve: Vec<(String, SocketAddr)>) -> bool {
+    let tries = hosts.into_iter().map(|(host, port)| {
+        let fixed = resolve
+            .iter()
+            .find(|(h, _)| *h == host)
+            .map(|(_, a)| a.ip());
+        async move {
+            let connect = async {
+                match fixed {
+                    Some(ip) => TcpStream::connect((ip, port)).await,
+                    None => TcpStream::connect((host.as_str(), port)).await,
+                }
+            };
+            matches!(
+                tokio::time::timeout(Duration::from_secs(5), connect).await,
+                Ok(Ok(_))
+            )
+        }
+    });
+    let mut tries: JoinSet<bool> = tries.collect();
+    while let Some(ok) = tries.join_next().await {
+        if ok.unwrap_or(false) {
+            return true;
+        }
+    }
+    false
 }
 
 // -----------------------------------------------------------------------------
@@ -208,6 +393,11 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     let mut tally = Tally::default();
     let mut inflight = JoinSet::new();
     let mut dispatched = 0u64;
+    let mut net = NetWatch::new(cfg.outage_pause, now);
+    // A running probe of a network that is down.
+    let mut probe: Option<JoinHandle<bool>> = None;
+    // With `max_rate`, when the next fetch may start.
+    let mut next_start = now;
     // Pages sent to the parse pool whose links haven't come back. Links can arrive before
     // their fetch task is joined, so this dips below 0 for a moment.
     let mut pending_parse = 0isize;
@@ -224,14 +414,27 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     loop {
         // Fill the free slots with whatever the frontier allows now.
         let mut wake = None;
+        // A wait that isn't politeness: the network is down, or `max_rate`.
+        let mut hold = None;
         while stop_at.is_none() && inflight.len() < cfg.concurrency && dispatched < cfg.budget {
-            match frontier.next(Instant::now()) {
+            let now = Instant::now();
+            if net.down() {
+                break; // nothing starts until a probe gets through
+            }
+            if cfg.max_rate.is_some() && next_start > now {
+                hold = Some(next_start);
+                break;
+            }
+            match frontier.next(now) {
                 Next::Job(job) => {
                     if let Job::Page { entry, .. } = &job {
                         dispatched += 1;
                         tally.retries += u64::from(entry.retries > 0);
                     }
-                    inflight.spawn(fetch(ctx.clone(), job));
+                    if let Some(rate) = cfg.max_rate {
+                        next_start = next_start.max(now) + Duration::from_secs_f64(1.0 / rate);
+                    }
+                    inflight.spawn(fetch(ctx.clone(), job, net.outages));
                 }
                 Next::WaitUntil(t) => {
                     wake = Some(t);
@@ -254,16 +457,34 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
             break;
         }
 
-        let timer = stop_at.or(wake);
+        if net.down() && probe.is_none() && stop_at.is_none() {
+            if now >= net.probe_at {
+                let hosts = net.recent.iter().cloned().collect();
+                probe = Some(tokio::spawn(reachable(hosts, cfg.resolve.clone())));
+            } else {
+                hold = Some(net.probe_at);
+            }
+        }
+        let timer = stop_at.or(match (wake, hold) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        });
         tokio::select! {
             Some(done) = inflight.join_next() => match done {
-                Ok(done) => on_done(done, &mut frontier, &mut tally, &mut pending_parse),
+                Ok(done) => {
+                    let counts = Counts { tally: &mut tally, pending_parse: &mut pending_parse, dispatched: &mut dispatched };
+                    on_done(done, &mut frontier, &mut net, counts);
+                }
                 // A fetch task panicked: a bug, not a per-URL error.
                 Err(e) => {
                     fatal = Some(e.into());
                     break;
                 }
             },
+            up = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
+                probe = None;
+                net.probed(up.unwrap_or(false), Instant::now(), &mut tally);
+            }
             Some(children) = links_rx.recv() => {
                 pending_parse -= 1;
                 let now = Instant::now();
@@ -281,8 +502,8 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
             () = &mut shutdown, if stop_at.is_none() => stop_at = Some(Instant::now() + cfg.grace),
             _ = progress.tick(), if cfg.progress.is_some() => {
                 if let Some(tx) = &cfg.progress {
-                    let stopping = stop_at.is_some();
-                    let snap = tally.progress(started.elapsed(), inflight.len(), frontier.stats(), stopping);
+                    let (stopping, paused) = (stop_at.is_some(), net.down());
+                    let snap = tally.progress(started.elapsed(), inflight.len(), frontier.stats(), stopping, paused);
                     tx.send_replace(snap);
                 }
             }
@@ -290,6 +511,12 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     }
     if let Some(t) = blocked_since {
         tally.idle_slot += t.elapsed();
+    }
+    if let Some(p) = probe {
+        p.abort();
+    }
+    if let Some(since) = net.down_since {
+        tally.outage += since.elapsed();
     }
     // Fetching is over; say so while the parse pool and the store finish writing.
     if let Some(tx) = &cfg.progress {
@@ -299,6 +526,7 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
             inflight.len(),
             frontier.stats(),
             stopping,
+            false,
         );
         tx.send_replace(Progress {
             saving: true,
@@ -338,8 +566,14 @@ fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
         return Err("delay_factor must be between 0 and 1000".into());
     }
     let too_long = |d: Duration| d > DAY;
-    if too_long(cfg.min_delay) || too_long(cfg.robots_retry) || too_long(cfg.grace) {
-        return Err("min_delay, robots_retry and grace must be at most 24 h".into());
+    if [cfg.min_delay, cfg.robots_retry, cfg.grace, cfg.outage_pause]
+        .into_iter()
+        .any(too_long)
+    {
+        return Err("min_delay, robots_retry, grace and outage_pause must be at most 24 h".into());
+    }
+    if cfg.max_rate.is_some_and(|r| !(0.001..=1e6).contains(&r)) {
+        return Err("max_rate must be between 0.001 and 1,000,000 fetches a second".into());
     }
     Ok(())
 }
@@ -403,21 +637,18 @@ pub fn user_agent(contact: &str) -> Result<String, BoxError> {
 
 // -----------------------------------------------------------------------------
 
-async fn fetch(ctx: Arc<Ctx>, job: Job) -> Done {
+async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32) -> Done {
     let (host, entry) = match job {
         Job::Robots { host, url } => {
-            let (rules, elapsed) = match ctx.fetcher.fetch_robots(&url).await {
-                Ok(r) => (
-                    RobotsRules::from_response(r.status, &r.body, &ctx.robots_agent),
-                    r.elapsed,
-                ),
-                // Unreachable (RFC 9309): fetch nothing from the host until a retry succeeds.
-                Err(_) => (RobotsRules::Unreachable, Duration::ZERO),
-            };
+            let result = ctx.fetcher.fetch_robots(&url).await.map(|r| {
+                let rules = RobotsRules::from_response(r.status, &r.body, &ctx.robots_agent);
+                (rules, r.elapsed)
+            });
             return Done::Robots {
                 host,
-                rules,
-                elapsed,
+                url,
+                result,
+                started,
             };
         }
         Job::Page { host, entry } => (host, entry),
@@ -470,21 +701,50 @@ async fn fetch(ctx: Arc<Ctx>, job: Job) -> Done {
         entry,
         result,
         parsing,
+        started,
     }
 }
 
 // -----------------------------------------------------------------------------
 
-/// Politeness, retries and redirects for one finished fetch.
-fn on_done(done: Done, frontier: &mut Frontier, tally: &mut Tally, pending_parse: &mut isize) {
+/// The scheduler's counters that a finished fetch updates.
+struct Counts<'a> {
+    tally: &'a mut Tally,
+    pending_parse: &'a mut isize,
+    dispatched: &'a mut u64,
+}
+
+// -----------------------------------------------------------------------------
+
+/// Politeness, retries, redirects and the outage watch for one finished fetch.
+fn on_done(done: Done, frontier: &mut Frontier, net: &mut NetWatch, counts: Counts) {
+    let Counts {
+        tally,
+        pending_parse,
+        dispatched,
+    } = counts;
     let now = Instant::now();
+    // No response at all: a timeout or a failed connection (DNS, refused, TLS).
+    let unanswered = |e: &FetchError| e.retryable();
     let (host, entry, result, parsing) = match done {
         Done::Robots {
             host,
-            rules,
-            elapsed,
+            url,
+            result,
+            started,
         } => {
             tally.robots_fetches += 1;
+            let answered = !result.as_ref().is_err_and(unanswered);
+            if answered {
+                net.answered_by(&url, false);
+            }
+            if net.finish(started, answered, false, now, tally) {
+                tally.excused += 1;
+                frontier.release(host, None, now);
+                return;
+            }
+            // Unreachable (RFC 9309): fetch nothing from the host until a retry succeeds.
+            let (rules, elapsed) = result.unwrap_or((RobotsRules::Unreachable, Duration::ZERO));
             frontier.complete_robots(host, rules, elapsed, now);
             return;
         }
@@ -493,7 +753,25 @@ fn on_done(done: Done, frontier: &mut Frontier, tally: &mut Tally, pending_parse
             entry,
             result,
             parsing,
-        } => (host, entry, result, parsing),
+            started,
+        } => {
+            let answered = !result.as_ref().is_err_and(unanswered);
+            if answered {
+                net.answered_by(&entry.url, true);
+            }
+            if net.finish(started, answered, true, now, tally) {
+                // Caught in an outage: as if it never started, apart from its error row.
+                if let Err(e) = &result {
+                    *tally.errors.entry(e.kind()).or_default() += 1;
+                }
+                tally.excused += 1;
+                tally.retries -= u64::from(entry.retries > 0);
+                *dispatched -= 1;
+                frontier.release(host, Some(entry), now);
+                return;
+            }
+            (host, entry, result, parsing)
+        }
     };
     *pending_parse += isize::from(parsing);
     let (retry, redirect) = match result {
@@ -668,6 +946,8 @@ fn write_report(cfg: &CrawlConfig, parse_workers: usize, report: &Report) -> Res
         "robots_retry_secs": cfg.robots_retry.as_secs_f64(),
         "grace_secs": cfg.grace.as_secs_f64(),
         "warc_rotate_at": cfg.warc_rotate_at,
+        "max_rate": cfg.max_rate,
+        "outage_pause_secs": cfg.outage_pause.as_secs_f64(),
         "parse_workers": parse_workers,
     });
     let mut file = OpenOptions::new()

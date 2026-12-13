@@ -57,6 +57,11 @@ The rules for each website:
   - Try `robots.txt` again after 1 minute, then after 2.
   - After 3 failures, give up on the site.
 - **Know when to stop:** give up on a site after 5 failures in a row, and stop at a page limit per site.
+- **Don't blame sites for your own network.** If 16 page downloads in a row get no answer at all, the problem is this machine's connection, not the sites. The crawler then:
+  - starts nothing new and shows "paused" on screen;
+  - gives back the downloads that were running, so they don't count against their sites, their retries or the page budget;
+  - checks every 2 s, then 4, 8, 16, up to every 30 s, whether the network is back, by opening a plain connection to a few sites that answered lately (no page request, so no site sees a visit);
+  - starts again as soon as a check gets through. After 12 failed checks (about 4.5 minutes) it starts again anyway, in case those sites went down rather than the network, so a crawl of dead sites still ends.
 
 Behind the scenes, every website is always in exactly one of these states:
 
@@ -146,7 +151,7 @@ What it shows:
 - **The network is the limit, not the computer.** It used 97 CPU seconds in 5 minutes.
 - **Following every link drifts off topic.** Only 26% of the saved pages came from the seed sites. Choosing which links to follow first is part 3's job.
 - **A bug it found:** the crawler kept connections open to reuse them for a site's next page. On the real web, reused connections often hung until the timeout. Side-by-side test crawls showed 15–22% timeouts with reuse and 5–7% without, while `curl` fetched the hung pages fine from the same machine. Now every fetch opens its own connection. Compared with the first real crawl, this one took 25% less time, gave up on 938 sites instead of 3,650, and used half the memory.
-- **The timeouts were the home router.** Later crawls with `ping` and DNS checks running alongside showed the whole connection dropping for 30–90 s at a time at 256 and 512 slots, with the router itself no longer answering. All three settings averaged about 65 pages a second, but 128 slots had no outages and 0.4% errors, so 128 is now the default. A server connection should handle more.
+- **The timeouts were the home router.** Later crawls with `ping` and DNS checks running alongside showed the whole connection dropping for 30–90 s at a time at 256 and 512 slots, with the router itself no longer answering. All three settings averaged about 65 pages a second, but 128 slots had no outages and 0.4% errors, so 128 is now the default. A server connection should handle more. Since then the crawler also pauses during a network outage instead of failing every download, and `--max-rate` can cap how many new connections it opens per second.
 
 ## Using it
 
@@ -155,6 +160,9 @@ Build once, with `cargo build --release`; the program is `mccrawl`.
 ```sh
 # Crawl real sites. --contact goes into the User-Agent so site owners can reach you.
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler
+
+# The same, opening at most 60 new connections a second (for a router that struggles)
+mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --max-rate 60
 
 # Serve the fake web, to point a crawl at it (prints a curl example)
 mccrawl mockweb --hosts 10000 --port 8080

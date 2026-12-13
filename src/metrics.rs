@@ -26,6 +26,12 @@ pub struct Tally {
     pub latencies_ms: Vec<u32>,
     /// Time with a free fetch slot but no host allowed yet: the cost of politeness.
     pub idle_slot: Duration,
+    /// Network outages noticed (a run of fetches failing with no response at all).
+    pub outages: u64,
+    /// Time fetching was paused for them.
+    pub outage: Duration,
+    /// Fetches caught in an outage, given back to the frontier at no cost to budget or host.
+    pub excused: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -43,6 +49,9 @@ pub struct Report {
     pub non_html: u64,
     pub robots_fetches: u64,
     pub idle_slot_secs: f64,
+    pub outages: u64,
+    pub outage_secs: f64,
+    pub excused: u64,
     pub latency_p50_ms: u32,
     pub latency_p99_ms: u32,
     /// User + system CPU of the whole process. `None` off Linux.
@@ -86,6 +95,9 @@ impl Tally {
             non_html: self.non_html,
             robots_fetches: self.robots_fetches,
             idle_slot_secs: self.idle_slot.as_secs_f64(),
+            outages: self.outages,
+            outage_secs: self.outage.as_secs_f64(),
+            excused: self.excused,
             latency_p50_ms: percentile(&self.latencies_ms, 0.5),
             latency_p99_ms: percentile(&self.latencies_ms, 0.99),
             cpu_secs: cpu_secs(),
@@ -105,6 +117,7 @@ impl Tally {
         in_flight: usize,
         frontier: FrontierStats,
         stopping: bool,
+        paused: bool,
     ) -> Progress {
         let from = self.latencies_ms.len().saturating_sub(RECENT);
         let mut recent = self.latencies_ms[from..].to_vec();
@@ -121,6 +134,7 @@ impl Tally {
             recent_p99_ms: percentile(&recent, 0.99),
             frontier,
             stopping,
+            paused,
             saving: false,
         }
     }
@@ -147,6 +161,8 @@ pub struct Progress {
     pub frontier: FrontierStats,
     /// The shutdown signal fired: nothing new starts, and the fetches in flight are finishing.
     pub stopping: bool,
+    /// The network is down: fetching is paused until a probe gets through.
+    pub paused: bool,
     /// The last snapshot: fetching is over, and the parse pool and the store are writing what
     /// is left, which can take seconds.
     pub saving: bool,
