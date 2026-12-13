@@ -129,7 +129,7 @@ What's left: the saver thread is the limit again in raw mode, mostly the time sp
 
 ### A real crawl
 
-The 163 sites in [`seeds/technical.txt`](seeds/technical.txt), 30,000 fetches, the default settings (512 slots, robots.txt obeyed), over a home connection:
+The 163 sites in [`seeds/technical.txt`](seeds/technical.txt), 30,000 fetches, 512 slots (the default then), robots.txt obeyed, over a home connection:
 
 | | |
 |---|---|
@@ -146,7 +146,7 @@ What it shows:
 - **The network is the limit, not the computer.** It used 97 CPU seconds in 5 minutes.
 - **Following every link drifts off topic.** Only 26% of the saved pages came from the seed sites. Choosing which links to follow first is part 3's job.
 - **A bug it found:** the crawler kept connections open to reuse them for a site's next page. On the real web, reused connections often hung until the timeout. Side-by-side test crawls showed 15–22% timeouts with reuse and 5–7% without, while `curl` fetched the hung pages fine from the same machine. Now every fetch opens its own connection. Compared with the first real crawl, this one took 25% less time, gave up on 938 sites instead of 3,650, and used half the memory.
-- **Still open:** 16% of fetches time out at 512 slots, rising as the crawl reaches more sites, though `curl` fetches those pages fine. Ruled out so far: DNS, HTTP/2, bandwidth, the router, shared hosting and the sites themselves. Next is timing each stage of a fetch inside the crawler.
+- **The timeouts were the home router.** Later crawls with `ping` and DNS checks running alongside showed the whole connection dropping for 30–90 s at a time at 256 and 512 slots, with the router itself no longer answering. All three settings averaged about 65 pages a second, but 128 slots had no outages and 0.4% errors, so 128 is now the default. A server connection should handle more.
 
 ## Using it
 

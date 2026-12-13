@@ -27,6 +27,14 @@ use url::Url;
 /// No test crawl should take this long; past it, the crawl is reported as hung.
 const LIMIT: Duration = Duration::from_secs(30);
 
+#[test]
+fn default_concurrency_is_the_home_network_limit() {
+    assert_eq!(
+        CrawlConfig::new(Vec::new(), PathBuf::new()).concurrency,
+        128
+    );
+}
+
 fn out_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("mccrawl-crawler-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);

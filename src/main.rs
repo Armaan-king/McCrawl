@@ -57,7 +57,10 @@ struct CrawlArgs {
     #[arg(long, default_value_t = 100_000, value_parser = value_parser!(u64).range(1..))]
     budget: u64,
     /// Fetches in flight at once
-    #[arg(long, default_value_t = 512, value_parser = value_parser!(u32).range(1..))]
+    // Home-network limit: more slots overload a home router. Measured 2026-12-13 on home Wi-Fi:
+    // 128 slots ran with no outages, while 256 and 512 took the network down every ~2 min and
+    // still averaged the same ~65 pages/s. Raise it on a server or data-centre link.
+    #[arg(long, default_value_t = 128, value_parser = value_parser!(u32).range(1..))]
     concurrency: u32,
     /// Most pages fetched from one host
     #[arg(long, default_value_t = 500, value_parser = value_parser!(u32).range(1..))]

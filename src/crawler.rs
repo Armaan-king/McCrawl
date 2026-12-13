@@ -85,7 +85,8 @@ impl CrawlConfig {
             seeds,
             out_dir,
             budget: 100_000,
-            concurrency: 512,
+            // Home-network limit, kept in step with the `--concurrency` default in main.rs.
+            concurrency: 128,
             per_host_cap: 500,
             min_delay: Duration::from_secs(1),
             delay_factor: 5.0,

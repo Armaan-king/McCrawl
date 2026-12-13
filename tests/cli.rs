@@ -180,6 +180,8 @@ fn help_lists_every_command_and_flag() {
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
+    // 128 slots is the home-network limit; more took a home router down.
+    assert!(help.contains("[default: 128]"), "{help}");
     let o = mccrawl(&["--version"]);
     assert_eq!(
         text(&o.stdout).trim(),
