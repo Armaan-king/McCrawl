@@ -22,6 +22,8 @@ pub enum Theme {
     Mocha,
 }
 
+// -----------------------------------------------------------------------------
+
 /// Colors as 0xRRGGBB.
 struct Palette {
     title: u32,
@@ -84,12 +86,16 @@ pub fn color_wanted(is_terminal: bool, no_color: Option<&OsStr>, term: Option<&O
     is_terminal && no_color.is_none_or(OsStr::is_empty) && term.is_none_or(|t| t != "dumb")
 }
 
+// -----------------------------------------------------------------------------
+
 /// A theme, with color on or off. Off, every function here gives the same text uncolored.
 #[derive(Clone, Copy)]
 pub struct Paint {
     pal: &'static Palette,
     color: bool,
 }
+
+// -----------------------------------------------------------------------------
 
 impl Paint {
     pub fn new(theme: Theme, color: bool) -> Self {
@@ -100,6 +106,8 @@ impl Paint {
         Self { pal, color }
     }
 
+    // -------------------------------------------------------------------------
+
     /// For a stream: color if it is a terminal and the environment doesn't say otherwise.
     pub fn detect(theme: Theme, is_terminal: bool) -> Self {
         let (no_color, term) = (std::env::var_os("NO_COLOR"), std::env::var_os("TERM"));
@@ -109,9 +117,13 @@ impl Paint {
         )
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn color(&self) -> bool {
         self.color
     }
+
+    // -------------------------------------------------------------------------
 
     // ponytail: 24-bit color only; add a 256-color fallback if a terminal without it turns up.
     fn fg(&self, rgb: u32, bold: bool, s: &str) -> String {
@@ -122,6 +134,8 @@ impl Paint {
         let (r, g, bl) = (rgb >> 16, (rgb >> 8) & 0xff, rgb & 0xff);
         format!("\x1b[{b}38;2;{r};{g};{bl}m{s}\x1b[0m")
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn label(&self, s: &str) -> String {
         self.fg(self.pal.dim, false, s)
@@ -142,6 +156,8 @@ impl Paint {
         self.fg(self.pal.bad, true, s)
     }
 
+    // -------------------------------------------------------------------------
+
     /// The gradient at `t` in 0..=1.
     fn grad(&self, t: f64) -> u32 {
         let stops = self.pal.grad;
@@ -151,6 +167,8 @@ impl Paint {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn mix(a: u32, b: u32, t: f64) -> u32 {
     let channel = |shift: u32| {
         let (x, y) = (((a >> shift) & 0xff) as f64, ((b >> shift) & 0xff) as f64);
@@ -158,6 +176,8 @@ fn mix(a: u32, b: u32, t: f64) -> u32 {
     };
     channel(16) | channel(8) | channel(0)
 }
+
+// -----------------------------------------------------------------------------
 
 /// `--help` in the default theme. (It is printed before `--theme` is read.)
 pub fn help_styles() -> Styles {
@@ -175,6 +195,8 @@ pub fn help_styles() -> Styles {
         .valid(c(p.ok))
         .invalid(c(p.warn))
 }
+
+// -----------------------------------------------------------------------------
 
 /// Columns `s` takes: its characters minus color codes. Every symbol used here is one column.
 pub fn width(s: &str) -> usize {
@@ -194,16 +216,22 @@ pub fn width(s: &str) -> usize {
         .count()
 }
 
+// -----------------------------------------------------------------------------
+
 fn pad(s: String, w: usize) -> String {
     let n = width(&s);
     s + &" ".repeat(w.saturating_sub(n))
 }
+
+// -----------------------------------------------------------------------------
 
 /// `left` and `right` on one line of `WIDTH`, at least one space apart.
 fn spread(left: &str, right: &str) -> String {
     let gap = WIDTH.saturating_sub(2 + width(left) + width(right)).max(1);
     format!("  {left}{}{right}", " ".repeat(gap))
 }
+
+// -----------------------------------------------------------------------------
 
 /// 12,345 below a million, then 1.2M, 3.4B …; at most 7 columns for any u64.
 pub fn count(n: u64) -> String {
@@ -229,6 +257,8 @@ pub fn count(n: u64) -> String {
     out
 }
 
+// -----------------------------------------------------------------------------
+
 /// 412 MiB, 1.02 GiB …
 pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
@@ -245,6 +275,8 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// 180 ms, 2.4 s
 pub fn ms(v: u32) -> String {
     if v < 1000 {
@@ -254,11 +286,15 @@ pub fn ms(v: u32) -> String {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// hh:mm:ss (hours keep growing past 99).
 pub fn clock(d: Duration) -> String {
     let s = d.as_secs();
     format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
+
+// -----------------------------------------------------------------------------
 
 /// Pages per second, at most 7 columns.
 fn rate_text(r: f64) -> String {
@@ -269,6 +305,8 @@ fn rate_text(r: f64) -> String {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn ratio(a: u64, b: u64) -> f64 {
     if b == 0 {
         0.0
@@ -276,6 +314,8 @@ fn ratio(a: u64, b: u64) -> f64 {
         (a as f64 / b as f64).min(1.0)
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// A bar of `frac` × `CELLS` in eighths of a cell, with at least a sliver when above 0.
 fn blocks(frac: f64) -> String {
@@ -288,10 +328,14 @@ fn blocks(frac: f64) -> String {
     s
 }
 
+// -----------------------------------------------------------------------------
+
 /// Page fetches finished, failed ones included: what the budget counts down.
 fn done(p: &Progress) -> u64 {
     p.pages.saturating_add(p.errors)
 }
+
+// -----------------------------------------------------------------------------
 
 /// The logo beside three lines: the name and `command`, then `facts` and `place` (both already
 /// painted). Without color, one line.
@@ -321,6 +365,8 @@ pub fn banner(k: &Paint, command: &str, facts: &str, place: &str) -> Vec<String>
         .collect()
 }
 
+// -----------------------------------------------------------------------------
+
 /// The live crawl panel. It keeps what a single snapshot can't show: the rate over time and
 /// the CPU use between samples.
 pub struct Dashboard {
@@ -336,6 +382,8 @@ pub struct Dashboard {
     cpu_pct: Option<f64>,
 }
 
+// -----------------------------------------------------------------------------
+
 impl Dashboard {
     pub fn new(k: Paint, title: &str, budget: u64, concurrency: usize) -> Self {
         Self {
@@ -349,6 +397,8 @@ impl Dashboard {
             cpu_pct: None,
         }
     }
+
+    // -------------------------------------------------------------------------
 
     /// Takes in a snapshot. The first sets the baseline; then, every `SAMPLE`, the rate since
     /// the last sample joins the graph and the CPU use is measured. `cpu_secs` is the process
@@ -375,6 +425,8 @@ impl Dashboard {
         self.last = Some(here);
     }
 
+    // -------------------------------------------------------------------------
+
     /// The last sample, or the average so far until there is one.
     fn rate(&self, p: &Progress) -> f64 {
         match self.rates.back() {
@@ -384,14 +436,20 @@ impl Dashboard {
         }
     }
 
+    // -------------------------------------------------------------------------
+
     /// Turns the spinner one step, so the panel shows it's alive between snapshots.
     pub fn tick(&mut self) {
         self.frame += 1;
     }
 
+    // -------------------------------------------------------------------------
+
     fn spin(&self) -> String {
         SPIN[self.frame % SPIN.len()].to_string()
     }
+
+    // -------------------------------------------------------------------------
 
     /// The progress bar: heavy and colored for what's done, light and faint for the rest.
     fn bar(&self, frac: f64) -> String {
@@ -405,6 +463,8 @@ impl Dashboard {
         }
         s
     }
+
+    // -------------------------------------------------------------------------
 
     /// Rate samples, scaled to the highest; missing ones are faint baselines on the left.
     fn spark(&self) -> String {
@@ -422,6 +482,8 @@ impl Dashboard {
         }
         s
     }
+
+    // -------------------------------------------------------------------------
 
     /// The whole panel, every line at most `WIDTH` columns.
     pub fn panel(&self, p: &Progress, mem_mb: Option<f64>) -> Vec<String> {
@@ -537,6 +599,8 @@ impl Dashboard {
         lines
     }
 
+    // -------------------------------------------------------------------------
+
     /// One line, for a window too small for the panel.
     pub fn line(&self, p: &Progress) -> String {
         let k = &self.k;
@@ -559,6 +623,8 @@ impl Dashboard {
             k.label(&format!("pages/s · {} errors", count(p.errors))),
         )
     }
+
+    // -------------------------------------------------------------------------
 
     /// One uncolored line for logs, when stderr isn't a terminal.
     pub fn plain(&self, p: &Progress) -> String {
@@ -589,6 +655,8 @@ impl Dashboard {
         )
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// The end card: what was fetched, then where it went. It isn't redrawn, so a long path may
 /// wrap.
@@ -632,6 +700,8 @@ pub fn summary(k: &Paint, r: &Report, stopped_early: bool, out: &str) -> Vec<Str
     ]
 }
 
+// -----------------------------------------------------------------------------
+
 /// A Markdown table with right-aligned cells. With color the header is highlighted and the
 /// rules dimmed, so it reads the same either way and pastes as Markdown.
 pub fn table(k: &Paint, head: &[&str], rows: &[Vec<String>]) -> Vec<String> {
@@ -666,13 +736,19 @@ pub fn table(k: &Paint, head: &[&str], rows: &[Vec<String>]) -> Vec<String> {
     out
 }
 
+// -----------------------------------------------------------------------------
+
 pub fn error(k: &Paint, msg: &str) -> String {
     format!("{} {msg}", k.bad("error:"))
 }
 
+// -----------------------------------------------------------------------------
+
 pub fn warning(k: &Paint, msg: &str) -> String {
     format!("{} {msg}", k.warn("warning:"))
 }
+
+// -----------------------------------------------------------------------------
 
 /// What replaces the `prev` lines drawn last with `lines`: up `prev` lines, clear to the end of
 /// the screen, the new lines. Wrapped in synchronized-output marks, so terminals that know
@@ -691,6 +767,8 @@ pub fn redraw(prev: usize, lines: &[String]) -> String {
     s
 }
 
+// -----------------------------------------------------------------------------
+
 /// Draws frames in place on stderr. While it lives the cursor is hidden and line wrapping is
 /// off, so a window narrower than a line clips it instead of breaking the redraw; dropping it
 /// erases the last frame and restores both.
@@ -698,17 +776,23 @@ pub struct Live {
     drawn: usize,
 }
 
+// -----------------------------------------------------------------------------
+
 impl Live {
     pub fn start() -> Self {
         emit("\x1b[?25l\x1b[?7l");
         Self { drawn: 0 }
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn draw(&mut self, lines: &[String]) {
         emit(&redraw(self.drawn, lines));
         self.drawn = lines.len();
     }
 }
+
+// -----------------------------------------------------------------------------
 
 impl Drop for Live {
     fn drop(&mut self) {
@@ -717,16 +801,22 @@ impl Drop for Live {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// Writes to stderr, ignoring errors: a closed stderr mustn't stop a crawl.
 pub fn emit(s: &str) {
     let _ = std::io::stderr().write_all(s.as_bytes());
 }
+
+// -----------------------------------------------------------------------------
 
 /// Whether `lines` of the panel fit the window, keeping a row for the cursor. A taller panel
 /// would scroll, and the next redraw couldn't reach its top. True when the size is unknown.
 pub fn fits(lines: usize) -> bool {
     window().is_none_or(|(cols, rows)| cols >= WIDTH && rows > lines)
 }
+
+// -----------------------------------------------------------------------------
 
 /// The (columns, rows) of the terminal on stderr.
 fn window() -> Option<(usize, usize)> {

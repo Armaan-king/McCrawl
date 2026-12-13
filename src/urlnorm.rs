@@ -47,6 +47,8 @@ pub fn normalize(base: &Url, href: &str) -> Option<Url> {
     Some(url)
 }
 
+// -----------------------------------------------------------------------------
+
 /// RFC 3986 §6.2.2: decode escapes of unreserved characters (`%7E` → `~`, `%41` → `A`) and
 /// uppercase the hex of all others (`%2f` → `%2F`). Reserved characters stay encoded, since
 /// decoding `%2F` or `%26` would change the URL's meaning; malformed escapes are left alone.
@@ -80,6 +82,8 @@ fn normalize_percent(s: &str) -> Option<String> {
     (out != s).then_some(out)
 }
 
+// -----------------------------------------------------------------------------
+
 /// Trap signature: one path segment appearing more than 3 times (`/a/b/a/b/a/b/a/`),
 /// typical of relative-link loops and calendar-style infinite URL spaces.
 fn has_repeated_segment(url: &Url) -> bool {
@@ -94,6 +98,8 @@ fn has_repeated_segment(url: &Url) -> bool {
             *c > 3
         })
 }
+
+// -----------------------------------------------------------------------------
 
 /// Politeness key: the lowercase hostname (no port).
 pub fn host_key(url: &Url) -> Option<&str> {

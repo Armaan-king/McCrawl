@@ -79,6 +79,8 @@ pub struct CrawlConfig {
     pub warc_rotate_at: u64,
 }
 
+// -----------------------------------------------------------------------------
+
 impl CrawlConfig {
     pub fn new(seeds: Vec<Url>, out_dir: PathBuf) -> Self {
         Self {
@@ -102,6 +104,8 @@ impl CrawlConfig {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// Shared by every fetch task.
 struct Ctx {
     fetcher: Fetcher,
@@ -110,11 +114,15 @@ struct Ctx {
     store_tx: mpsc::Sender<StoreMsg>,
 }
 
+// -----------------------------------------------------------------------------
+
 struct ParseJob {
     entry: UrlEntry,
     resp: FetchResponse,
     fetched_at: u64,
 }
+
+// -----------------------------------------------------------------------------
 
 /// What the scheduler needs from a page response; the body has gone to the store or the parser.
 struct Meta {
@@ -125,6 +133,8 @@ struct Meta {
     bytes: u64,
     is_html: bool,
 }
+
+// -----------------------------------------------------------------------------
 
 enum Done {
     Robots {
@@ -140,6 +150,8 @@ enum Done {
         parsing: bool,
     },
 }
+
+// -----------------------------------------------------------------------------
 
 /// Crawl until the budget is spent, nothing is left to fetch, or `shutdown` completes (then
 /// fetches in flight get `grace` to finish). Writes `pages.jsonl`, WARC files and `report.json`
@@ -315,6 +327,8 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     Ok(report)
 }
 
+// -----------------------------------------------------------------------------
+
 /// Settings that would hang the crawl or panic deep inside it are refused up front.
 fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
     if cfg.concurrency == 0 {
@@ -329,6 +343,8 @@ fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
     }
     Ok(())
 }
+
+// -----------------------------------------------------------------------------
 
 /// Seed URLs from a seeds file: one URL per line, normalized. Blank lines and `#` comments are
 /// skipped, and a comment may follow the URL. Every other line gives a warning instead.
@@ -357,6 +373,8 @@ pub fn parse_seeds(text: &str) -> (Vec<Url>, Vec<String>) {
     (seeds, warnings)
 }
 
+// -----------------------------------------------------------------------------
+
 /// The User-Agent `McCrawl/0.1 (+contact)`, which tells site owners who runs the crawl. The
 /// contact must be an http(s) URL or an email address, in plain ASCII.
 pub fn user_agent(contact: &str) -> Result<String, BoxError> {
@@ -382,6 +400,8 @@ pub fn user_agent(contact: &str) -> Result<String, BoxError> {
     }
     Ok(format!("McCrawl/0.1 (+{contact})"))
 }
+
+// -----------------------------------------------------------------------------
 
 async fn fetch(ctx: Arc<Ctx>, job: Job) -> Done {
     let (host, entry) = match job {
@@ -453,6 +473,8 @@ async fn fetch(ctx: Arc<Ctx>, job: Job) -> Done {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// Politeness, retries and redirects for one finished fetch.
 fn on_done(done: Done, frontier: &mut Frontier, tally: &mut Tally, pending_parse: &mut isize) {
     let now = Instant::now();
@@ -518,6 +540,8 @@ fn on_done(done: Done, frontier: &mut Frontier, tally: &mut Tally, pending_parse
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn parse_worker(
     jobs: &Mutex<mpsc::Receiver<ParseJob>>,
     store_tx: &mpsc::Sender<StoreMsg>,
@@ -536,6 +560,8 @@ fn parse_worker(
         let _ = links_tx.blocking_send(children.unwrap_or_default());
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Parses one page, sends its row and WARC payload to the store, and returns the links to follow.
 fn parse_page(job: ParseJob, store_tx: &mpsc::Sender<StoreMsg>) -> Vec<UrlEntry> {
@@ -589,6 +615,8 @@ fn parse_page(job: ParseJob, store_tx: &mpsc::Sender<StoreMsg>) -> Vec<UrlEntry>
     children
 }
 
+// -----------------------------------------------------------------------------
+
 /// The fields every row has, whatever happened to the fetch.
 fn record(entry: &UrlEntry, fetched_at: u64) -> PageRecord {
     PageRecord {
@@ -602,6 +630,8 @@ fn record(entry: &UrlEntry, fetched_at: u64) -> PageRecord {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// A row with nothing to archive or fingerprint: an error, a non-2xx or a non-HTML response.
 fn row(record: PageRecord) -> StoreMsg {
     StoreMsg {
@@ -612,11 +642,15 @@ fn row(record: PageRecord) -> StoreMsg {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
+
+// -----------------------------------------------------------------------------
 
 /// `report.json`: the report plus the settings it ran with. Never overwrites a file.
 fn write_report(cfg: &CrawlConfig, parse_workers: usize, report: &Report) -> Result<(), BoxError> {

@@ -36,6 +36,8 @@ pub struct UrlEntry {
     pub redirect_hops: u8,
 }
 
+// -----------------------------------------------------------------------------
+
 impl UrlEntry {
     pub fn seed(url: Url) -> Self {
         Self {
@@ -48,6 +50,8 @@ impl UrlEntry {
         }
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn child(url: Url, parent: &UrlEntry, parent_url: Arc<str>) -> Self {
         let depth = parent.depth.saturating_add(1);
         Self {
@@ -59,11 +63,15 @@ impl UrlEntry {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Debug)]
 pub enum Job {
     Robots { host: HostId, url: Url },
     Page { host: HostId, entry: UrlEntry },
 }
+
+// -----------------------------------------------------------------------------
 
 #[derive(Debug)]
 pub enum Next {
@@ -75,6 +83,8 @@ pub enum Next {
     /// Nothing queued and nothing in flight.
     Done,
 }
+
+// -----------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy)]
 pub enum Outcome {
@@ -92,6 +102,8 @@ pub enum Outcome {
     NetworkError,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Debug, Clone)]
 pub struct FrontierConfig {
     pub min_delay: Duration,
@@ -104,6 +116,8 @@ pub struct FrontierConfig {
     pub max_robots_attempts: u32,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct FrontierStats {
     pub hosts: usize,
@@ -114,12 +128,16 @@ pub struct FrontierStats {
     pub dropped_dead: u64,
 }
 
+// -----------------------------------------------------------------------------
+
 /// A queued URL, ordered by (priority, then FIFO among equals).
 struct Queued {
     priority: i32,
     seq: u64,
     entry: UrlEntry,
 }
+
+// -----------------------------------------------------------------------------
 
 impl Ord for Queued {
     fn cmp(&self, other: &Self) -> Ordering {
@@ -130,17 +148,23 @@ impl Ord for Queued {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 impl PartialOrd for Queued {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
+// -----------------------------------------------------------------------------
+
 impl PartialEq for Queued {
     fn eq(&self, other: &Self) -> bool {
         self.cmp(other).is_eq()
     }
 }
+
+// -----------------------------------------------------------------------------
 
 impl Eq for Queued {}
 
@@ -162,6 +186,8 @@ struct Host {
     dead: bool,
 }
 
+// -----------------------------------------------------------------------------
+
 impl Host {
     fn new(name: String, robots_url: Url, now: Instant) -> Self {
         Self {
@@ -180,6 +206,8 @@ impl Host {
         }
     }
 
+    // -------------------------------------------------------------------------
+
     /// Mark dead and drop the queue; returns how many URLs were dropped.
     fn kill(&mut self) -> u64 {
         self.dead = true;
@@ -189,12 +217,16 @@ impl Host {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// The politeness formula's base: `max(crawl_delay, min_delay, k × response_time)`.
 fn base_delay(cfg: &FrontierConfig, crawl_delay: Duration, elapsed: Duration) -> Duration {
     crawl_delay
         .max(cfg.min_delay)
         .max(elapsed.mul_f64(cfg.delay_factor))
 }
+
+// -----------------------------------------------------------------------------
 
 pub struct Frontier {
     cfg: FrontierConfig,
@@ -210,6 +242,8 @@ pub struct Frontier {
     /// Only the `dropped_*` counters live here; the rest is computed in `stats()`.
     stats: FrontierStats,
 }
+
+// -----------------------------------------------------------------------------
 
 // ponytail: one scheduler task owns this, so one core is the ceiling; SP2 shards by hash(host).
 impl Frontier {
@@ -227,6 +261,8 @@ impl Frontier {
         }
     }
 
+    // -------------------------------------------------------------------------
+
     /// Queue a newly discovered URL. `false` if it was seen before or has no host.
     pub fn push(&mut self, entry: UrlEntry, now: Instant) -> bool {
         if host_key(&entry.url).is_none() || !self.seen.insert(&entry.url) {
@@ -236,10 +272,14 @@ impl Frontier {
         true
     }
 
+    // -------------------------------------------------------------------------
+
     /// Queue a retry of an already-seen URL (bypasses the seen-set).
     pub fn requeue(&mut self, entry: UrlEntry, now: Instant) {
         self.enqueue(entry, now);
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn next(&mut self, now: Instant) -> Next {
         // 1. Promote every host whose wait is over.
@@ -270,9 +310,13 @@ impl Frontier {
         }
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn is_done(&self) -> bool {
         self.in_flight == 0 && self.waiting.is_empty() && self.ready.is_empty()
     }
+
+    // -------------------------------------------------------------------------
 
     /// Politeness after a page fetch:
     /// `delay = max(base, min(base × backoff, max_backoff))`, then at least `Retry-After`,
@@ -316,6 +360,8 @@ impl Frontier {
         self.schedule(host);
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn complete_robots(
         &mut self,
         host: HostId,
@@ -344,9 +390,13 @@ impl Frontier {
         self.schedule(host);
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn host_name(&self, host: HostId) -> &str {
         &self.hosts[host as usize].name
     }
+
+    // -------------------------------------------------------------------------
 
     /// O(hosts); called for progress lines every few seconds, not per URL.
     pub fn stats(&self) -> FrontierStats {
@@ -357,6 +407,8 @@ impl Frontier {
             ..self.stats.clone()
         }
     }
+
+    // -------------------------------------------------------------------------
 
     fn enqueue(&mut self, entry: UrlEntry, now: Instant) {
         let Some(name) = host_key(&entry.url) else {
@@ -385,6 +437,8 @@ impl Frontier {
         });
         self.schedule(id);
     }
+
+    // -------------------------------------------------------------------------
 
     /// The host's next job: robots.txt if its rules are missing or stale, else its best allowed URL.
     /// `None` (host stays unscheduled) if robots or the page cap dropped everything it had.
@@ -421,6 +475,8 @@ impl Frontier {
         }
         None
     }
+
+    // -------------------------------------------------------------------------
 
     /// Put the host in the waiting heap, unless it's dead, busy, already scheduled or has nothing queued.
     fn schedule(&mut self, id: HostId) {

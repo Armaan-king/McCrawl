@@ -28,6 +28,8 @@ pub struct Tally {
     pub idle_slot: Duration,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Serialize, Debug)]
 pub struct Report {
     pub wall_secs: f64,
@@ -51,6 +53,8 @@ pub struct Report {
     pub store: StoreSummary,
 }
 
+// -----------------------------------------------------------------------------
+
 impl Tally {
     /// Counts one page response.
     pub fn page(&mut self, status: u16, bytes: u64, elapsed: Duration) {
@@ -60,6 +64,8 @@ impl Tally {
         self.latencies_ms
             .push(u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX));
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn report(
         mut self,
@@ -88,6 +94,8 @@ impl Tally {
             store,
         }
     }
+
+    // -------------------------------------------------------------------------
 
     /// A snapshot for the live display. Latency percentiles are over the last `RECENT`
     /// responses, so they follow what the crawl is doing now and cost little to compute.
@@ -144,11 +152,15 @@ pub struct Progress {
     pub saving: bool,
 }
 
+// -----------------------------------------------------------------------------
+
 /// 0 for a zero duration rather than infinity, which JSON can't hold (serde_json writes null).
 fn per_sec(n: u64, wall: Duration) -> f64 {
     let secs = wall.as_secs_f64();
     if secs > 0.0 { n as f64 / secs } else { 0.0 }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Nearest-rank percentile of ascending `sorted`: the smallest value with at least a fraction
 /// `p` of the data at or below it. `p` outside 0..=1 acts as the nearest end (NaN as 0); empty
@@ -163,11 +175,15 @@ pub fn percentile(sorted: &[u32], p: f64) -> u32 {
     sorted[rank.clamp(1, sorted.len()) - 1]
 }
 
+// -----------------------------------------------------------------------------
+
 /// The `VmHWM` (peak resident set) line of `/proc/<pid>/status`, in kB.
 pub fn parse_vmhwm_kb(status: &str) -> Option<u64> {
     let value = status.lines().find_map(|l| l.strip_prefix("VmHWM:"))?;
     value.trim().strip_suffix("kB")?.trim_end().parse().ok()
 }
+
+// -----------------------------------------------------------------------------
 
 /// User + system CPU seconds from `/proc/<pid>/stat`: fields 14 and 15, in ticks of 1/100 s
 /// (USER_HZ, 100 on every mainstream Linux). Fields are counted after the last `)`, since the
@@ -179,10 +195,14 @@ pub fn parse_cpu_secs(stat: &str) -> Option<f64> {
     Some((utime as f64 + stime as f64) / 100.0)
 }
 
+// -----------------------------------------------------------------------------
+
 pub fn peak_rss_mb() -> Option<f64> {
     let kb = parse_vmhwm_kb(&std::fs::read_to_string("/proc/self/status").ok()?)?;
     Some(kb as f64 / 1024.0)
 }
+
+// -----------------------------------------------------------------------------
 
 pub fn cpu_secs() -> Option<f64> {
     parse_cpu_secs(&std::fs::read_to_string("/proc/self/stat").ok()?)

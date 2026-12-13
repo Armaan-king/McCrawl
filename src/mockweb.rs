@@ -27,6 +27,8 @@ pub struct MockConfig {
     pub cross_host_pct: u32,
 }
 
+// -----------------------------------------------------------------------------
+
 impl Default for MockConfig {
     /// 1,000 hosts × 500 pages of about 30 KB with 20 links each, answering in 20–200 ms.
     fn default() -> Self {
@@ -40,6 +42,8 @@ impl Default for MockConfig {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// How a host behaves, chosen by `host % 10`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub enum Behavior {
     Normal,
 }
 
+// -----------------------------------------------------------------------------
+
 pub fn behavior(host: u32) -> Behavior {
     match host % 10 {
         0 => Behavior::DisallowPrivate,
@@ -66,9 +72,13 @@ pub fn behavior(host: u32) -> Behavior {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 pub fn host_name(i: u32) -> String {
     format!("h{i}.mock")
 }
+
+// -----------------------------------------------------------------------------
 
 /// Inverse of `host_name`, for exactly the spelling it produces (`h01.mock` is not host 1).
 pub fn host_index(name: &str) -> Option<u32> {
@@ -79,6 +89,8 @@ pub fn host_index(name: &str) -> Option<u32> {
         .ok()?;
     (host_name(i) == name).then_some(i)
 }
+
+// -----------------------------------------------------------------------------
 
 /// Status and body of the host's robots.txt.
 pub fn robots_txt(host: u32) -> (u16, String) {
@@ -106,15 +118,21 @@ impl SplitMix64 {
         z ^ (z >> 31)
     }
 
+    // -------------------------------------------------------------------------
+
     /// Uniform in `0..n`; 0 when `n` is 0.
     fn below(&mut self, n: u32) -> u32 {
         (self.next() % u64::from(n.max(1))) as u32
     }
 
+    // -------------------------------------------------------------------------
+
     fn word(&mut self) -> &'static str {
         &WORDS[self.below(4096) as usize]
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Page `page` of `host`, identical on every call. Every 10th page (`page % 10 == 9`) repeats
 /// the page before it except for the title, so near-duplicate detection has something to find.
@@ -149,6 +167,8 @@ pub fn page_html(cfg: &MockConfig, port: u16, host: u32, page: u32) -> String {
     html
 }
 
+// -----------------------------------------------------------------------------
+
 fn push_link(html: &mut String, cfg: &MockConfig, port: u16, host: u32, rng: &mut SplitMix64) {
     let n = rng.below(cfg.pages_per_host);
     let href = if rng.below(100) < cfg.cross_host_pct {
@@ -162,6 +182,8 @@ fn push_link(html: &mut String, cfg: &MockConfig, port: u16, host: u32, rng: &mu
     let _ = write!(html, "<a href=\"{href}\">{a} {b}</a> ");
 }
 
+// -----------------------------------------------------------------------------
+
 /// Upper bound on a polite crawl's speed in pages/s: each host whose robots.txt is up allows
 /// one request per `max(min_delay, Crawl-delay)`. Benchmarks report throughput against it.
 pub fn politeness_ceiling(cfg: &MockConfig, min_delay: Duration) -> f64 {
@@ -174,6 +196,8 @@ pub fn politeness_ceiling(cfg: &MockConfig, min_delay: Duration) -> f64 {
         .sum()
 }
 
+// -----------------------------------------------------------------------------
+
 /// One request as the server saw it. `at` is when it arrived, before any latency.
 #[derive(Clone, Debug)]
 pub struct Hit {
@@ -182,6 +206,8 @@ pub struct Hit {
     pub at: Instant,
     pub status: u16,
 }
+
+// -----------------------------------------------------------------------------
 
 struct Shared {
     cfg: MockConfig,
@@ -194,10 +220,14 @@ struct Shared {
     big: Bytes,
 }
 
+// -----------------------------------------------------------------------------
+
 pub struct MockWeb {
     pub addr: SocketAddr,
     shared: Arc<Shared>,
 }
+
+// -----------------------------------------------------------------------------
 
 /// Serve on `127.0.0.1:port` (0 picks a free port) until the tokio runtime shuts down.
 pub async fn start(cfg: MockConfig, port: u16) -> std::io::Result<MockWeb> {
@@ -220,6 +250,8 @@ pub async fn start(cfg: MockConfig, port: u16) -> std::io::Result<MockWeb> {
     Ok(MockWeb { addr, shared })
 }
 
+// -----------------------------------------------------------------------------
+
 impl MockWeb {
     /// DNS overrides that send every mock host name to this server.
     pub fn resolve_overrides(&self) -> Vec<(String, SocketAddr)> {
@@ -227,6 +259,8 @@ impl MockWeb {
             .map(|i| (host_name(i), self.addr))
             .collect()
     }
+
+    // -------------------------------------------------------------------------
 
     /// Root URLs of the first `n` hosts.
     pub fn seeds(&self, n: u32) -> Vec<Url> {
@@ -236,11 +270,15 @@ impl MockWeb {
             .collect()
     }
 
+    // -------------------------------------------------------------------------
+
     /// Every request so far, in logging order (sort by `at` for timing).
     pub fn hits(&self) -> Vec<Hit> {
         self.shared.hits.lock().unwrap().clone()
     }
 }
+
+// -----------------------------------------------------------------------------
 
 async fn handle(State(web): State<Arc<Shared>>, req: Request) -> Response {
     let at = Instant::now();
@@ -274,6 +312,8 @@ async fn handle(State(web): State<Arc<Shared>>, req: Request) -> Response {
     resp
 }
 
+// -----------------------------------------------------------------------------
+
 fn respond(web: &Shared, host: u32, path: &str) -> Response {
     let html = |body: Bytes| ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], body);
     match path {
@@ -302,11 +342,15 @@ fn respond(web: &Shared, host: u32, path: &str) -> Response {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// `RateLimited` hosts refuse every 3rd page request (atomic, so exact under concurrency).
 fn rate_limited(web: &Shared, host: u32) -> bool {
     behavior(host) == Behavior::RateLimited
         && web.page_requests[host as usize].fetch_add(1, Ordering::Relaxed) % 3 == 2
 }
+
+// -----------------------------------------------------------------------------
 
 /// `/` is page 0; `/p/{n}` and `/private/{n}` are page `n`.
 fn page_number(path: &str) -> Option<u32> {
@@ -318,6 +362,8 @@ fn page_number(path: &str) -> Option<u32> {
         .parse()
         .ok()
 }
+
+// -----------------------------------------------------------------------------
 
 /// How long `host` takes to answer `path`: fixed, so tests can work out the least politeness
 /// gap after each request.

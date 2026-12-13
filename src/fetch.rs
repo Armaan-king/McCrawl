@@ -29,6 +29,8 @@ pub struct FetchConfig {
     pub resolve: Vec<(String, SocketAddr)>,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Debug)]
 pub struct FetchResponse {
     pub status: u16,
@@ -46,6 +48,8 @@ pub struct FetchResponse {
     pub elapsed: Duration,
 }
 
+// -----------------------------------------------------------------------------
+
 /// DNS and TLS failures count as `Connect`: reqwest reports them all as connect errors.
 #[derive(Debug)]
 pub enum FetchError {
@@ -54,10 +58,14 @@ pub enum FetchError {
     Other(String),
 }
 
+// -----------------------------------------------------------------------------
+
 impl FetchError {
     pub fn retryable(&self) -> bool {
         matches!(self, Self::Timeout | Self::Connect(_))
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn kind(&self) -> &'static str {
         match self {
@@ -68,6 +76,8 @@ impl FetchError {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 impl fmt::Display for FetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -76,6 +86,8 @@ impl fmt::Display for FetchError {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
 
 impl Error for FetchError {}
 
@@ -101,11 +113,15 @@ impl From<reqwest::Error> for FetchError {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 pub struct Fetcher {
     page: Client,
     robots: Client,
     max_body: usize,
 }
+
+// -----------------------------------------------------------------------------
 
 impl Fetcher {
     pub fn new(cfg: &FetchConfig) -> Result<Self, reqwest::Error> {
@@ -139,15 +155,21 @@ impl Fetcher {
         })
     }
 
+    // -------------------------------------------------------------------------
+
     /// One page. The body is read only if the response is HTML.
     pub async fn fetch_page(&self, url: &Url) -> Result<FetchResponse, FetchError> {
         self.fetch(&self.page, url, true).await
     }
 
+    // -------------------------------------------------------------------------
+
     /// robots.txt, read whatever its content type.
     pub async fn fetch_robots(&self, url: &Url) -> Result<FetchResponse, FetchError> {
         self.fetch(&self.robots, url, false).await
     }
+
+    // -------------------------------------------------------------------------
 
     async fn fetch(
         &self,
@@ -197,11 +219,15 @@ impl Fetcher {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn is_html_type(content_type: &str) -> bool {
     let essence = content_type.split(';').next().unwrap_or_default().trim();
     essence.eq_ignore_ascii_case("text/html")
         || essence.eq_ignore_ascii_case("application/xhtml+xml")
 }
+
+// -----------------------------------------------------------------------------
 
 /// reqwest already removes `Content-Encoding` when it decodes the body, so one still present
 /// is true of the stored bytes and is kept. hyper always removes chunking, and the body may be
@@ -220,6 +246,8 @@ fn http_head(status: StatusCode, headers: &HeaderMap, body_len: usize) -> Vec<u8
     head.extend_from_slice(format!("content-length: {body_len}\r\n\r\n").as_bytes());
     head
 }
+
+// -----------------------------------------------------------------------------
 
 /// `Retry-After` as delta-seconds (RFC 9110 §10.2.3). Digits only; a value too big for u64
 /// saturates (the frontier caps it at 24 h).

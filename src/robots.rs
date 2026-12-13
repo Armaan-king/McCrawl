@@ -16,6 +16,8 @@ pub enum RobotsRules {
     Unreachable,
 }
 
+// -----------------------------------------------------------------------------
+
 impl RobotsRules {
     /// RFC 9309 §2.3.1: 2xx → obey the file; 4xx → there is no file, so allow all;
     /// 5xx or anything else → unreachable, so disallow all. 429 counts as a server
@@ -35,6 +37,8 @@ impl RobotsRules {
         }
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn allowed(&self, url: &Url) -> bool {
         match self {
             Self::AllowAll => true,
@@ -42,6 +46,8 @@ impl RobotsRules {
             Self::Unreachable => false,
         }
     }
+
+    // -------------------------------------------------------------------------
 
     /// The file's Crawl-delay, capped at `MAX_CRAWL_DELAY`. `try_from_secs_f32` returns an
     /// error on `inf`/overflow, where `from_secs_f32` would panic and take down the crawl.
@@ -51,6 +57,8 @@ impl RobotsRules {
         Some(delay.min(MAX_CRAWL_DELAY))
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Rewrite rules containing `$` so they never need a compiled pattern, erring on the strict side:
 /// a Disallow without its end anchor blocks a superset, and a dropped Allow only blocks more.
@@ -73,6 +81,8 @@ fn strip_end_anchors(body: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+// -----------------------------------------------------------------------------
 
 /// `scheme://host:port/robots.txt` for any URL on that host.
 pub fn robots_url(url: &Url) -> Url {

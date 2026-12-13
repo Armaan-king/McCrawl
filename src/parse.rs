@@ -17,6 +17,8 @@ pub struct Link {
     pub nofollow: bool,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Debug, Default)]
 pub struct Parsed {
     /// The first HTML `<title>`, whitespace collapsed.
@@ -32,6 +34,8 @@ pub struct Parsed {
     pub links: Vec<Link>,
 }
 
+// -----------------------------------------------------------------------------
+
 /// Text is collected raw and cleaned once at the end, so entities split across chunks still decode.
 struct State {
     out: Parsed,
@@ -41,6 +45,8 @@ struct State {
     anchor: Option<usize>,
     title_done: bool,
 }
+
+// -----------------------------------------------------------------------------
 
 // ponytail: streaming limits: a link before `<base>` resolves against the page URL, `<noscript>`
 // is raw text to lol_html (links inside are missed), and only `<meta charset>` sets the encoding
@@ -166,15 +172,21 @@ pub fn parse(page_url: &Url, html: &[u8]) -> Parsed {
     out
 }
 
+// -----------------------------------------------------------------------------
+
 fn resolve(base: &Url, href: Option<String>) -> Option<Url> {
     normalize(base, &decode_entities(&href?))
 }
+
+// -----------------------------------------------------------------------------
 
 /// `rel` is a space-separated, case-insensitive token list.
 fn has_token(list: &str, token: &str) -> bool {
     list.split_ascii_whitespace()
         .any(|t| t.eq_ignore_ascii_case(token))
 }
+
+// -----------------------------------------------------------------------------
 
 /// Every text node ends with a space, so `<td>a</td><td>b</td>` reads "a b". The price is that
 /// `<b>H</b>ello` reads "H ello": splitting a rare word beats gluing every table cell together.
@@ -184,6 +196,8 @@ fn push_text(buf: &mut String, t: &TextChunk) {
         buf.push(' ');
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Decode entities, then collapse whitespace runs (`&nbsp;` included) to single spaces.
 fn clean(raw: &str) -> String {
@@ -196,6 +210,8 @@ fn clean(raw: &str) -> String {
     }
     out
 }
+
+// -----------------------------------------------------------------------------
 
 /// Decode HTML character references: every numeric one (`&#65;`, `&#x42;`) and the common named
 /// ones. The `;` is required, and anything that isn't a known reference is left as written.
@@ -302,6 +318,8 @@ fn char_ref(name: &str) -> Option<char> {
         _ => return None,
     })
 }
+
+// -----------------------------------------------------------------------------
 
 /// HTML's numeric rules: NUL, surrogates and values past U+10FFFF become U+FFFD, and 0x80–0x9F
 /// are read as Windows-1252, because old pages write `&#150;` meaning "–".

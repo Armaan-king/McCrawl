@@ -32,6 +32,8 @@ struct Cli {
     command: Command,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Subcommand)]
 enum Command {
     /// Crawl the web, starting from a file of seed URLs
@@ -41,6 +43,8 @@ enum Command {
     /// Measure crawl speed against an in-process mock web
     Bench(BenchArgs),
 }
+
+// -----------------------------------------------------------------------------
 
 #[derive(Args)]
 struct CrawlArgs {
@@ -70,6 +74,8 @@ struct CrawlArgs {
     min_delay_ms: u64,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Args)]
 struct MockArgs {
     /// Hosts to serve, h0.mock to h<N-1>.mock
@@ -82,6 +88,8 @@ struct MockArgs {
     #[arg(long, default_value = "20..200", value_parser = parse_latency)]
     latency_ms: (u64, u64),
 }
+
+// -----------------------------------------------------------------------------
 
 #[derive(Args)]
 struct BenchArgs {
@@ -101,6 +109,8 @@ struct BenchArgs {
     out: Option<PathBuf>,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Mode {
     /// 1 s between requests to a host and k = 5, against 20-200 ms responses
@@ -108,6 +118,8 @@ enum Mode {
     /// No delays anywhere: the crawler's own ceiling
     Raw,
 }
+
+// -----------------------------------------------------------------------------
 
 /// One bench run, as written to `bench.json`.
 #[derive(Serialize)]
@@ -126,6 +138,8 @@ struct BenchRun {
     peak_rss_mb: Option<f64>,
     stopped_early: bool,
 }
+
+// -----------------------------------------------------------------------------
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -148,6 +162,8 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+// -----------------------------------------------------------------------------
 
 async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
     let k = Paint::detect(theme, std::io::stderr().is_terminal());
@@ -196,6 +212,8 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
     Ok(())
 }
 
+// -----------------------------------------------------------------------------
+
 async fn serve_mock(
     a: MockArgs,
     theme: Theme,
@@ -227,6 +245,8 @@ async fn serve_mock(
     stopped(stop).await;
     Ok(())
 }
+
+// -----------------------------------------------------------------------------
 
 async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
     let k = Paint::detect(theme, std::io::stderr().is_terminal());
@@ -366,6 +386,8 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
     Ok(())
 }
 
+// -----------------------------------------------------------------------------
+
 /// Runs a crawl and shows its progress on stderr: the live panel in a terminal, otherwise a
 /// plain line every few seconds.
 async fn run_live(
@@ -382,6 +404,8 @@ async fn run_live(
     let _ = view.await; // it ends once `run` has dropped the sender
     result
 }
+
+// -----------------------------------------------------------------------------
 
 async fn show(mut rx: watch::Receiver<Progress>, mut dash: Dashboard, live: bool) {
     if !live {
@@ -422,6 +446,8 @@ async fn show(mut rx: watch::Receiver<Progress>, mut dash: Dashboard, live: bool
     }
 }
 
+// -----------------------------------------------------------------------------
+
 /// Watches Ctrl-C and SIGTERM for the whole process. The first turns the flag on, which
 /// stops the crawl gracefully; a second quits at once.
 fn watch_signals() -> std::io::Result<watch::Receiver<bool>> {
@@ -448,11 +474,15 @@ fn watch_signals() -> std::io::Result<watch::Receiver<bool>> {
     Ok(rx)
 }
 
+// -----------------------------------------------------------------------------
+
 fn quit_now() -> ! {
     ui::emit(ui::RESTORE);
     ui::emit("\nforced stop: the output may be incomplete\n");
     std::process::exit(130)
 }
+
+// -----------------------------------------------------------------------------
 
 /// Completes once a stop is asked for; never, if the signal watcher is gone.
 async fn stopped(mut stop: watch::Receiver<bool>) {
@@ -460,6 +490,8 @@ async fn stopped(mut stop: watch::Receiver<bool>) {
         std::future::pending::<()>().await;
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// The banner on stderr, then a blank line.
 fn banner(k: &Paint, command: &str, facts: &str, place: &str) {
@@ -469,6 +501,8 @@ fn banner(k: &Paint, command: &str, facts: &str, place: &str) {
     ui::emit("\n");
 }
 
+// -----------------------------------------------------------------------------
+
 /// Lines to stdout, ignoring errors (a closed pipe mustn't panic).
 fn print(lines: &[String]) {
     let mut out = std::io::stdout().lock();
@@ -476,6 +510,8 @@ fn print(lines: &[String]) {
         let _ = writeln!(out, "{line}");
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// I/O errors don't say which file they were about; this adds the output directory.
 fn explain(e: BoxError, out: &Path) -> BoxError {
@@ -490,6 +526,8 @@ fn explain(e: BoxError, out: &Path) -> BoxError {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn default_out(kind: &str) -> Result<PathBuf, BoxError> {
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -502,6 +540,8 @@ fn default_out(kind: &str) -> Result<PathBuf, BoxError> {
         .join(format!("{kind}-{secs}")))
 }
 
+// -----------------------------------------------------------------------------
+
 /// `path` with the home directory written as `~`.
 fn tilde(path: &Path) -> String {
     let home = std::env::var_os("HOME")
@@ -512,6 +552,8 @@ fn tilde(path: &Path) -> String {
         None => path.display().to_string(),
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// "20..200" or "50", in ms, at most a minute.
 fn parse_latency(s: &str) -> Result<(u64, u64), String> {
@@ -530,6 +572,8 @@ fn parse_latency(s: &str) -> Result<(u64, u64), String> {
     }
     Ok((lo, hi))
 }
+
+// -----------------------------------------------------------------------------
 
 /// Every fetch slot holds a socket, so lift the soft open-file limit to the hard one (often
 /// 1,024 → 500k+), instead of failing at high concurrency.

@@ -9,6 +9,7 @@
 - **Toolchain (WSL):** Rust 1.97.1 from Nix (home-manager; dotfiles are read-only Nix symlinks). Python 3.14, uv.
   - Stale rustup proxies in `~/.cargo/bin` shadow `cargo clippy` / `cargo fmt`. Run `cargo-clippy clippy --all-targets -- -D warnings` and `cargo-fmt` directly instead.
   - Build artifacts go to `~/.cargo-target/mccrawl`, set by the gitignored `.cargo/config.toml`.
+- **Code style (user preference, 2026-12-14):** items in `src/` are separated by a blank line, a `// ----` divider comment (indented to the item, 80 columns) and a blank line, so functions stand apart. Keep it when adding functions. Stable rustfmt collapses plain extra blank lines (`blank_lines_upper_bound` is nightly-only), which is why it is a comment.
 
 ## Files
 

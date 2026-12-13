@@ -47,6 +47,8 @@ pub struct PageRecord {
     pub near_dup: Option<String>,
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Serialize, Debug)]
 pub struct LinkOut {
     pub url: String,
@@ -54,12 +56,16 @@ pub struct LinkOut {
     pub nofollow: bool,
 }
 
+// -----------------------------------------------------------------------------
+
 /// A page as archived: the header block from `fetch` and the stored (decoded, capped) body.
 pub struct WarcPayload {
     pub http_head: Vec<u8>,
     pub body: Vec<u8>,
     pub truncated: bool,
 }
+
+// -----------------------------------------------------------------------------
 
 /// A `response` record compressed as one gzip member, ready to append to a WARC file.
 pub struct WarcRecord(Vec<u8>);
@@ -70,6 +76,8 @@ pub struct StoreMsg {
     pub body_hash: Option<u64>,
     pub warc: Option<WarcRecord>,
 }
+
+// -----------------------------------------------------------------------------
 
 impl StoreMsg {
     /// A row whose page is archived: the record for the row's URL, dated from its `fetched_at`.
@@ -92,6 +100,8 @@ impl StoreMsg {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 #[derive(Serialize, Default, Debug, Clone)]
 pub struct StoreSummary {
     pub records: u64,
@@ -101,6 +111,8 @@ pub struct StoreSummary {
     pub exact_dups: u64,
     pub near_dups: u64,
 }
+
+// -----------------------------------------------------------------------------
 
 /// `YYYY-MM-DDThh:mm:ssZ` (UTC) for `WARC-Date`. Howard Hinnant's `civil_from_days`, so no
 /// date crate; unsigned throughout, since the input can't be before 1970.
@@ -119,6 +131,8 @@ pub fn iso8601(unix_secs: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}:{s:02}Z")
 }
 
+// -----------------------------------------------------------------------------
+
 /// One WARC/1.1 record: the header lines in a fixed order, the payload, then `\r\n\r\n`.
 /// `target` and the `extra` values must be single-line; a serialized `Url` always is.
 pub fn warc_record(
@@ -135,6 +149,8 @@ pub fn warc_record(
     rec.extend_from_slice(b"\r\n\r\n");
     rec
 }
+
+// -----------------------------------------------------------------------------
 
 fn warc_header(
     kind: &str,
@@ -156,6 +172,8 @@ fn warc_header(
     h += &format!("Content-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n");
     h.into_bytes()
 }
+
+// -----------------------------------------------------------------------------
 
 /// `<urn:uuid:…>`, unique per record: a hash of the clock, the process id and a process-wide
 /// counter, laid out as an RFC 9562 version 8 (vendor-defined) UUID.
@@ -182,11 +200,15 @@ fn record_id() -> String {
     )
 }
 
+// -----------------------------------------------------------------------------
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
+
+// -----------------------------------------------------------------------------
 
 /// `parts`, compressed as one gzip member, at level 6 (zlib-rs, see Cargo.toml).
 fn gzip(parts: &[&[u8]]) -> Vec<u8> {
@@ -196,6 +218,8 @@ fn gzip(parts: &[&[u8]]) -> Vec<u8> {
     }
     gz.finish().expect("writing to memory can't fail")
 }
+
+// -----------------------------------------------------------------------------
 
 /// The `response` record of `url`, compressed.
 fn response(url: &str, unix_secs: u64, p: &WarcPayload) -> WarcRecord {
@@ -212,6 +236,8 @@ fn response(url: &str, unix_secs: u64, p: &WarcPayload) -> WarcRecord {
     );
     WarcRecord(gzip(&[&header, &p.http_head, &p.body, b"\r\n\r\n"]))
 }
+
+// -----------------------------------------------------------------------------
 
 /// Creates `crawl-{index:05}.warc.gz`, never overwriting one, and writes its `warcinfo` record.
 fn new_file(dir: &Path, index: u32) -> io::Result<(BufWriter<File>, u64)> {
@@ -237,6 +263,8 @@ fn new_file(dir: &Path, index: u32) -> io::Result<(BufWriter<File>, u64)> {
     Ok((file, gz.len() as u64))
 }
 
+// -----------------------------------------------------------------------------
+
 /// Appends `response` records to `crawl-NNNNN.warc.gz` files in one directory, starting a new
 /// file (with its own `warcinfo`) once the current one reaches `rotate_at` bytes.
 pub struct WarcWriter {
@@ -247,6 +275,8 @@ pub struct WarcWriter {
     files: u32,
     records: u64,
 }
+
+// -----------------------------------------------------------------------------
 
 impl WarcWriter {
     /// Starts `dir/crawl-00000.warc.gz`. Fails if it already exists.
@@ -262,9 +292,13 @@ impl WarcWriter {
         })
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn write_response(&mut self, url: &str, unix_secs: u64, p: &WarcPayload) -> io::Result<()> {
         self.append(&response(url, unix_secs, p))
     }
+
+    // -------------------------------------------------------------------------
 
     /// Rotation happens here, before the record, so every file but the first gets a response
     /// right after its `warcinfo`; the first rotates only once it holds one. So no file is just a
@@ -281,10 +315,14 @@ impl WarcWriter {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Everything a crawl writes, plus the duplicate indexes.
 pub struct Store {
@@ -298,6 +336,8 @@ pub struct Store {
     urls: Vec<String>,
     summary: StoreSummary,
 }
+
+// -----------------------------------------------------------------------------
 
 impl Store {
     /// Creates `dir` if needed, then `pages.jsonl` and the first WARC file. Fails rather than
@@ -317,6 +357,8 @@ impl Store {
             summary: StoreSummary::default(),
         })
     }
+
+    // -------------------------------------------------------------------------
 
     /// Marks duplicates, archives the payload if there is one, and appends the row.
     pub fn write(&mut self, m: StoreMsg) -> io::Result<()> {
@@ -352,10 +394,14 @@ impl Store {
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+
     fn flush(&mut self) -> io::Result<()> {
         self.jsonl.flush()?;
         self.warc.flush()
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn finish(mut self) -> io::Result<StoreSummary> {
         self.flush()?;
@@ -367,9 +413,13 @@ impl Store {
     }
 }
 
+// -----------------------------------------------------------------------------
+
 fn hex(v: u64) -> String {
     format!("{v:016x}")
 }
+
+// -----------------------------------------------------------------------------
 
 /// Runs `store` on its own thread until every sender is dropped, then finishes it. It flushes
 /// whenever the channel runs empty, so the output on disk is current whenever the crawl pauses.

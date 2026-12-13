@@ -14,15 +14,21 @@ pub fn url_hash(url: &Url) -> u64 {
     xxh3_64(url.as_str().as_bytes())
 }
 
+// -----------------------------------------------------------------------------
+
 /// Exact-duplicate key for response bodies (mirrors, `index.html` vs `/`).
 pub fn body_hash(body: &[u8]) -> u64 {
     xxh3_64(body)
 }
 
+// -----------------------------------------------------------------------------
+
 /// Number of differing bits; one `popcnt` instruction.
 pub fn hamming(a: u64, b: u64) -> u32 {
     (a ^ b).count_ones()
 }
+
+// -----------------------------------------------------------------------------
 
 /// 64-bit SimHash (Charikar) over lowercase word 3-shingles. Similar texts land within
 /// a few bits of each other; unrelated texts differ in about 32. Empty text → 0.
@@ -51,6 +57,8 @@ pub fn simhash(text: &str) -> u64 {
         .fold(0, |fp, (bit, &v)| if v > 0 { fp | (1 << bit) } else { fp })
 }
 
+// -----------------------------------------------------------------------------
+
 /// Every URL ever enqueued, stored as its 64-bit hash.
 // ponytail: 8 B/URL in RAM (~800 MB at 10^8); Bloom filter or on-disk set in sub-project 2.
 #[derive(Default)]
@@ -58,20 +66,28 @@ pub struct SeenSet {
     hashes: HashSet<u64>,
 }
 
+// -----------------------------------------------------------------------------
+
 impl SeenSet {
     /// `true` if the URL is new.
     pub fn insert(&mut self, url: &Url) -> bool {
         self.hashes.insert(url_hash(url))
     }
 
+    // -------------------------------------------------------------------------
+
     pub fn len(&self) -> usize {
         self.hashes.len()
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn is_empty(&self) -> bool {
         self.hashes.is_empty()
     }
 }
+
+// -----------------------------------------------------------------------------
 
 /// Near-duplicate lookup (Manku, Jain, Das Sarma, WWW 2007). Four tables, each keyed by one
 /// 16-bit block of the fingerprint. Pigeonhole: ≤ 3 differing bits leave at least one block
@@ -82,10 +98,14 @@ pub struct NearDupIndex {
     tables: [HashMap<u16, Vec<(u64, u32)>>; 4],
 }
 
+// -----------------------------------------------------------------------------
+
 impl NearDupIndex {
     fn block(fp: u64, i: usize) -> u16 {
         (fp >> (i * 16)) as u16
     }
+
+    // -------------------------------------------------------------------------
 
     /// Id of a stored fingerprint within `NEAR_DUP_BITS` of `fp`, if any.
     pub fn find(&self, fp: u64) -> Option<u32> {
@@ -97,6 +117,8 @@ impl NearDupIndex {
                 .map(|&(_, id)| id)
         })
     }
+
+    // -------------------------------------------------------------------------
 
     pub fn insert(&mut self, fp: u64, id: u32) {
         for (i, table) in self.tables.iter_mut().enumerate() {
