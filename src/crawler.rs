@@ -8,9 +8,10 @@ use crate::{
     dedup::{body_hash, simhash},
     fetch::{FetchConfig, FetchError, FetchResponse, Fetcher},
     frontier::{Frontier, FrontierConfig, HostId, Job, Next, Outcome, UrlEntry},
-    metrics::{Progress, Report, Tally},
+    metrics::{Links, Progress, Report, Tally, Totals},
     parse::parse,
     robots::RobotsRules,
+    shard::{Event, Mesh},
     store::{self, LinkOut, PageRecord, Store, StoreMsg, WarcPayload},
     urlnorm::{host_key, normalize},
 };
@@ -28,6 +29,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpStream,
     sync::{mpsc, watch},
@@ -64,7 +67,8 @@ const OUTAGE_GIVE_UP: u32 = 12;
 /// Hosts that answered lately, which a probe tries to connect to.
 const PROBE_HOSTS: usize = 8;
 
-#[derive(Clone, Debug)]
+/// Everything but `progress` can be saved and sent to another process.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CrawlConfig {
     pub seeds: Vec<Url>,
     pub out_dir: PathBuf,
@@ -85,6 +89,7 @@ pub struct CrawlConfig {
     pub robots_retry: Duration,
     /// Gets a snapshot every `PROGRESS_EVERY`. `run` drops it when it returns, which closes
     /// the channel.
+    #[serde(skip)]
     pub progress: Option<watch::Sender<Progress>>,
     /// After the shutdown signal, how long fetches in flight get to finish.
     pub grace: Duration,
@@ -122,6 +127,29 @@ impl CrawlConfig {
             outage_pause: Duration::from_secs(2),
         }
     }
+}
+
+// -----------------------------------------------------------------------------
+
+/// What the coordinator tells a worker.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Order {
+    /// Start no more fetches, and give the ones in flight `grace` to finish.
+    Stop,
+    /// The whole crawl is over: return once idle. Until then an idle worker waits, as another
+    /// may still send it URLs.
+    Finish,
+    /// Send a progress snapshot now, with this number in `links.poll`.
+    Poll(u64),
+}
+
+// -----------------------------------------------------------------------------
+
+/// What makes a crawl one worker's part of a bigger one.
+pub struct Worker {
+    pub mesh: Mesh,
+    /// Once this closes the coordinator is gone: stop, then finish.
+    pub orders: mpsc::UnboundedReceiver<Order>,
 }
 
 // -----------------------------------------------------------------------------
@@ -343,7 +371,30 @@ async fn reachable(hosts: Vec<(String, u16)>, resolve: Vec<(String, SocketAddr)>
 /// into `out_dir`, which must not hold an earlier crawl. A store failure ends the crawl with
 /// the store's error.
 pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result<Report, BoxError> {
+    Ok(crawl(cfg, None, shutdown).await?.report())
+}
+
+// -----------------------------------------------------------------------------
+
+/// One worker's part of a crawl: only the sites it owns, seeds included. URLs on other sites go
+/// to their owners, and it ends when `worker.orders` says so. `cfg` holds this worker's share of
+/// the budget, the slots and the rate, and its own `out_dir`.
+pub async fn run_worker(cfg: CrawlConfig, worker: Worker) -> Result<Totals, BoxError> {
+    crawl(cfg, Some(worker), std::future::pending()).await
+}
+
+// -----------------------------------------------------------------------------
+
+async fn crawl(
+    cfg: CrawlConfig,
+    worker: Option<Worker>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Totals, BoxError> {
     validate(&cfg)?;
+    let (mut mesh, mut orders) = worker.map(|w| (w.mesh, w.orders)).unzip();
+    if cfg.out_dir.join("worker-0").exists() {
+        return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
+    }
     let started = Instant::now();
     let fetcher = Fetcher::new(&FetchConfig {
         user_agent: cfg.user_agent.clone(),
@@ -355,13 +406,14 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     let (store_tx, store_rx) = mpsc::channel(CHANNEL);
     let store_thread = store::spawn(Store::open(&cfg.out_dir, cfg.warc_rotate_at)?, store_rx);
 
-    // Parse pool: one thread per core sharing one job queue. The queue is only as deep as the
-    // pool; past that, fetch tasks wait (backpressure).
-    let workers = thread::available_parallelism().map_or(1, NonZero::get);
-    let (parse_tx, parse_rx) = mpsc::channel(workers);
+    // Parse pool: one thread per core (shared out between workers), with one job queue. The
+    // queue is only as deep as the pool; past that, fetch tasks wait (backpressure).
+    let workers = mesh.as_ref().map_or(1, Mesh::workers);
+    let parsers = cores_each(workers);
+    let (parse_tx, parse_rx) = mpsc::channel(parsers);
     let (links_tx, mut links_rx) = mpsc::channel(CHANNEL);
     let parse_rx = Arc::new(Mutex::new(parse_rx));
-    let pool = (0..workers)
+    let pool = (0..parsers)
         .map(|i| {
             let (jobs, store_tx, links_tx) = (parse_rx.clone(), store_tx.clone(), links_tx.clone());
             thread::Builder::new()
@@ -387,7 +439,9 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     });
     let now = Instant::now();
     for seed in &cfg.seeds {
-        frontier.push(UrlEntry::seed(seed.clone()), now);
+        if mesh.as_ref().is_none_or(|m| m.owns(seed)) {
+            frontier.push(UrlEntry::seed(seed.clone()), now);
+        }
     }
 
     let mut tally = Tally::default();
@@ -401,8 +455,15 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     // Pages sent to the parse pool whose links haven't come back. Links can arrive before
     // their fetch task is joined, so this dips below 0 for a moment.
     let mut pending_parse = 0isize;
-    // The grace deadline, once the shutdown signal has fired.
+    // The grace deadline, once the shutdown signal has fired, and whether it has passed.
     let mut stop_at: Option<Instant> = None;
+    let mut abandoned = false;
+    // Whether to end once idle. A worker waits for the coordinator to say so.
+    let mut finish = mesh.is_none();
+    // The coordinator's last poll.
+    let mut poll = 0;
+    // The connection to another worker broke: URLs may be missing, so this worker can't end well.
+    let mut lost: Option<String> = None;
     // Since when a slot has been free but no host allowed (the cost of politeness).
     let mut blocked_since: Option<Instant> = None;
     let mut fatal: Option<BoxError> = None;
@@ -450,10 +511,10 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
         if wake.is_some() {
             blocked_since = Some(now);
         }
-        if inflight.is_empty()
+        let idle = inflight.is_empty()
             && pending_parse == 0
-            && (stop_at.is_some() || dispatched >= cfg.budget || frontier.is_done())
-        {
+            && (stop_at.is_some() || dispatched >= cfg.budget || frontier.is_done());
+        if idle && finish {
             break;
         }
 
@@ -465,16 +526,19 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
                 hold = Some(net.probe_at);
             }
         }
-        let timer = stop_at.or(match (wake, hold) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        });
+        let timer = match (stop_at, wake, hold) {
+            (Some(t), _, _) => (!abandoned).then_some(t),
+            (None, Some(a), Some(b)) => Some(a.min(b)),
+            (None, a, b) => a.or(b),
+        };
+        let mut show = false;
         tokio::select! {
             Some(done) = inflight.join_next() => match done {
                 Ok(done) => {
                     let counts = Counts { tally: &mut tally, pending_parse: &mut pending_parse, dispatched: &mut dispatched };
-                    on_done(done, &mut frontier, &mut net, counts);
+                    on_done(done, &mut frontier, &mut net, mesh.as_mut(), counts);
                 }
+                Err(e) if e.is_cancelled() => {} // abandoned below
                 // A fetch task panicked: a bug, not a per-URL error.
                 Err(e) => {
                     fatal = Some(e.into());
@@ -487,26 +551,76 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
             }
             Some(children) = links_rx.recv() => {
                 pending_parse -= 1;
+                let mine = match &mut mesh {
+                    Some(m) => m.route(children),
+                    None => children,
+                };
                 let now = Instant::now();
-                for child in children {
+                for child in mine {
                     frontier.push(child, now);
                 }
             }
+            event = async { mesh.as_mut().unwrap().recv().await }, if mesh.is_some() => match event {
+                Event::Urls(urls) => {
+                    let now = Instant::now();
+                    for url in urls {
+                        frontier.push(url, now);
+                    }
+                }
+                // At the end the others leave one by one; before that, it's a failure.
+                Event::Lost(why) if !finish => {
+                    lost = Some(why);
+                    stop_at = stop_at.or(Some(Instant::now() + cfg.grace));
+                    finish = true;
+                }
+                Event::Lost(_) => {}
+            },
+            order = async { orders.as_mut().unwrap().recv().await }, if orders.is_some() => match order {
+                Some(Order::Poll(n)) => {
+                    poll = n;
+                    show = true;
+                }
+                Some(Order::Finish) => finish = true,
+                Some(Order::Stop) => stop_at = stop_at.or(Some(Instant::now() + cfg.grace)),
+                None => {
+                    stop_at = stop_at.or(Some(Instant::now() + cfg.grace));
+                    finish = true;
+                    orders = None;
+                }
+            },
             // The store thread stopped early, so it failed; its error is returned below.
             () = ctx.store_tx.closed() => break,
             () = sleep_until(timer.unwrap_or(now).into()), if timer.is_some() => {
                 if stop_at.is_some() {
-                    break; // grace is over: abandon what is still in flight
+                    abandoned = true; // grace is over
+                    if mesh.is_none() {
+                        break;
+                    }
+                    // A worker goes on serving the others. Fetches already handed to the parse
+                    // pool have finished, so they are still joined above.
+                    inflight.abort_all();
                 }
             }
             () = &mut shutdown, if stop_at.is_none() => stop_at = Some(Instant::now() + cfg.grace),
-            _ = progress.tick(), if cfg.progress.is_some() => {
-                if let Some(tx) = &cfg.progress {
-                    let (stopping, paused) = (stop_at.is_some(), net.down());
-                    let snap = tally.progress(started.elapsed(), inflight.len(), frontier.stats(), stopping, paused);
-                    tx.send_replace(snap);
-                }
-            }
+            // Workers answer polls instead.
+            _ = progress.tick(), if cfg.progress.is_some() && mesh.is_none() => show = true,
+        }
+        if show && let Some(tx) = &cfg.progress {
+            let (stopping, paused) = (stop_at.is_some(), net.down());
+            let snap = tally.progress(
+                started.elapsed(),
+                inflight.len(),
+                frontier.stats(),
+                stopping,
+                paused,
+            );
+            let links = mesh.as_ref().map_or(Links::default(), |m| Links {
+                idle,
+                sent: m.sent,
+                received: m.received,
+                poll,
+            });
+            tx.send_replace(Progress { links, ..snap });
         }
     }
     if let Some(t) = blocked_since {
@@ -550,15 +664,26 @@ pub async fn run(cfg: CrawlConfig, shutdown: impl Future<Output = ()>) -> Result
     if let Some(e) = fatal {
         return Err(e);
     }
-    let report = tally.report(started.elapsed(), frontier.stats(), summary);
-    write_report(&cfg, workers, &report)?;
-    Ok(report)
+    let totals = tally.totals(started.elapsed(), frontier.stats(), summary);
+    let index = mesh.as_ref().map(Mesh::index);
+    write_report(&cfg, workers, index, &totals.clone().report())?;
+    match lost {
+        Some(why) => Err(why.into()),
+        None => Ok(totals),
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// Each worker's share of the CPU cores, at least one.
+pub(crate) fn cores_each(workers: usize) -> usize {
+    (thread::available_parallelism().map_or(1, NonZero::get) / workers).max(1)
 }
 
 // -----------------------------------------------------------------------------
 
 /// Settings that would hang the crawl or panic deep inside it are refused up front.
-fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
+pub(crate) fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
     if cfg.concurrency == 0 {
         return Err("concurrency must be at least 1".into());
     }
@@ -717,7 +842,13 @@ struct Counts<'a> {
 // -----------------------------------------------------------------------------
 
 /// Politeness, retries, redirects and the outage watch for one finished fetch.
-fn on_done(done: Done, frontier: &mut Frontier, net: &mut NetWatch, counts: Counts) {
+fn on_done(
+    done: Done,
+    frontier: &mut Frontier,
+    net: &mut NetWatch,
+    mesh: Option<&mut Mesh>,
+    counts: Counts,
+) {
     let Counts {
         tally,
         pending_parse,
@@ -762,7 +893,7 @@ fn on_done(done: Done, frontier: &mut Frontier, net: &mut NetWatch, counts: Coun
             if net.finish(started, answered, true, now, tally) {
                 // Caught in an outage: as if it never started, apart from its error row.
                 if let Err(e) = &result {
-                    *tally.errors.entry(e.kind()).or_default() += 1;
+                    *tally.errors.entry(e.kind().into()).or_default() += 1;
                 }
                 tally.excused += 1;
                 tally.retries -= u64::from(entry.retries > 0);
@@ -776,7 +907,7 @@ fn on_done(done: Done, frontier: &mut Frontier, net: &mut NetWatch, counts: Coun
     *pending_parse += isize::from(parsing);
     let (retry, redirect) = match result {
         Err(e) => {
-            *tally.errors.entry(e.kind()).or_default() += 1;
+            *tally.errors.entry(e.kind().into()).or_default() += 1;
             frontier.complete_page(host, Outcome::NetworkError, now);
             (e.retryable(), None)
         }
@@ -814,7 +945,14 @@ fn on_done(done: Done, frontier: &mut Frontier, net: &mut NetWatch, counts: Coun
             redirect_hops: hops,
             ..entry
         };
-        tally.redirects += u64::from(frontier.push(next, now));
+        let queued = match mesh {
+            Some(mesh) if !mesh.owns(&next.url) => {
+                mesh.route(vec![next]);
+                true // its owner may have seen it; this worker can't know
+            }
+            _ => frontier.push(next, now),
+        };
+        tally.redirects += u64::from(queued);
     }
 }
 
@@ -930,8 +1068,14 @@ fn unix_ms() -> u64 {
 
 // -----------------------------------------------------------------------------
 
-/// `report.json`: the report plus the settings it ran with. Never overwrites a file.
-fn write_report(cfg: &CrawlConfig, parse_workers: usize, report: &Report) -> Result<(), BoxError> {
+/// `report.json`: the report plus the settings it ran with. Never overwrites a file. `worker`
+/// is the worker it is about, if not the whole crawl.
+pub(crate) fn write_report(
+    cfg: &CrawlConfig,
+    workers: usize,
+    worker: Option<usize>,
+    report: &Report,
+) -> Result<(), BoxError> {
     let mut json = serde_json::to_value(report)?;
     json["config"] = serde_json::json!({
         "seeds": cfg.seeds.len(),
@@ -948,7 +1092,9 @@ fn write_report(cfg: &CrawlConfig, parse_workers: usize, report: &Report) -> Res
         "warc_rotate_at": cfg.warc_rotate_at,
         "max_rate": cfg.max_rate,
         "outage_pause_secs": cfg.outage_pause.as_secs_f64(),
-        "parse_workers": parse_workers,
+        "parse_workers": cores_each(workers),
+        "workers": workers,
+        "worker": worker,
     });
     let mut file = OpenOptions::new()
         .write(true)

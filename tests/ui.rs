@@ -68,6 +68,7 @@ fn sample() -> Progress {
         stopping: false,
         paused: false,
         saving: false,
+        ..Default::default()
     }
 }
 
@@ -298,6 +299,7 @@ fn no_numbers_break_the_panel_width() {
         stopping: false,
         paused: false,
         saving: false,
+        ..Default::default()
     };
     let start = Progress {
         elapsed: secs(1.0),
@@ -495,8 +497,8 @@ fn the_banner_is_the_logo_in_a_gradient_or_one_plain_line() {
 fn the_summary_says_what_was_fetched_and_where_it_went() {
     let mut t = Tally::default();
     t.page(200, 1, Duration::from_millis(1));
-    t.errors.insert("timeout", 2);
-    t.errors.insert("connect", 1);
+    t.errors.insert("timeout".into(), 2);
+    t.errors.insert("connect".into(), 1);
     let frontier = FrontierStats {
         hosts: 1_241,
         dead_hosts: 37,
@@ -507,7 +509,7 @@ fn the_summary_says_what_was_fetched_and_where_it_went() {
         near_dups: 412,
         ..Default::default()
     };
-    let mut r = t.report(Duration::from_secs(603), frontier, store);
+    let mut r = t.totals(Duration::from_secs(603), frontier, store).report();
     (r.pages, r.pages_per_sec, r.bytes) = (30_000, 49.76, 1_095_216_660);
     (r.latency_p50_ms, r.latency_p99_ms) = (175, 2200);
     let want = [
@@ -520,19 +522,20 @@ fn the_summary_says_what_was_fetched_and_where_it_went() {
         "          pages.jsonl · report.json · 3 WARC files".into(),
     ];
     assert_eq!(
-        ui::summary(&plain(), &r, false, "~/mccrawl-data/run-1"),
+        ui::summary(&plain(), &r, 1, false, "~/mccrawl-data/run-1"),
         want
     );
     let colored = ui::summary(
         &Paint::new(Theme::Mocha, true),
         &r,
+        1,
         false,
         "~/mccrawl-data/run-1",
     );
     assert_eq!(colored.iter().map(|l| strip(l)).collect::<Vec<_>>(), want);
     r.store.warc_files = 1;
     r.wall_secs = f64::NAN; // never panics
-    let early = ui::summary(&plain(), &r, true, "/data");
+    let early = ui::summary(&plain(), &r, 1, true, "/data");
     assert_eq!(early[0], spread("✓ stopped early", "00:00:00"));
     assert_eq!(
         early[6],

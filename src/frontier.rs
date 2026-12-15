@@ -10,6 +10,7 @@
 use crate::dedup::SeenSet;
 use crate::robots::{RobotsRules, robots_url};
 use crate::urlnorm::host_key;
+use serde::{Deserialize, Serialize};
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::Arc;
@@ -25,7 +26,7 @@ const MAX_BACKOFF_FACTOR: u32 = 1024;
 
 pub type HostId = u32;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UrlEntry {
     pub url: Url,
     pub depth: u16,
@@ -118,7 +119,7 @@ pub struct FrontierConfig {
 
 // -----------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Default, serde::Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FrontierStats {
     pub hosts: usize,
     pub dead_hosts: usize,
@@ -255,7 +256,8 @@ pub struct Frontier {
 
 // -----------------------------------------------------------------------------
 
-// ponytail: one scheduler task owns this, so one core is the ceiling; SP2 shards by hash(host).
+// ponytail: one scheduler task owns this, so one core is the ceiling; past it, `--workers` splits
+// the sites between processes by hash(host).
 impl Frontier {
     pub fn new(cfg: FrontierConfig) -> Self {
         Self {

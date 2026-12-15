@@ -14,7 +14,7 @@ use std::{
 };
 
 use flate2::{Compression, write::GzEncoder};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use xxhash_rust::xxh3::xxh3_128;
 
@@ -102,7 +102,7 @@ impl StoreMsg {
 
 // -----------------------------------------------------------------------------
 
-#[derive(Serialize, Default, Debug, Clone)]
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct StoreSummary {
     pub records: u64,
     /// `response` records; each file's `warcinfo` is not counted.

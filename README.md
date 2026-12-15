@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** part 1 (the core crawler) is done: all 15 steps, 186 tests. Results are [below](#results).
+> **Status:** part 1 (the core crawler) is done. Part 2 (scaling out) is under way: a crawl can now be [split between processes](#splitting-a-crawl-between-processes); saving and resuming, and a to-do list on disk, come next. 209 tests. Results are [below](#results).
 
 ## How it works
 
@@ -98,6 +98,27 @@ The first line keeps the crawler polite and the second keeps it useful. Both sta
 | An exact copy of a page | Compares a hash of the page content |
 | A near copy (same article, different ads) | Gives each page a text fingerprint (SimHash) so similar pages get similar fingerprints, then finds close matches with a lookup table instead of checking every page |
 
+### Splitting a crawl between processes
+
+`--workers 4` runs the crawl as 4 processes. Every website belongs to exactly one of them, picked by a hash of its name, so the rule "one download at a time from any website" holds across the whole crawl without the workers asking each other.
+
+```mermaid
+flowchart TB
+    C["Coordinator<br/>starts the workers, adds up their numbers,<br/>decides when the crawl is over"]
+    C <--> A["Worker 0<br/>its own sites, to-do list,<br/>downloaders and files"]
+    C <--> B["Worker 1<br/>its own sites, to-do list,<br/>downloaders and files"]
+    A -- "links to worker 1's sites" --> B
+    B -- "links to worker 0's sites" --> A
+```
+
+- **Links travel to their owner.** A worker that finds a link to another worker's site sends it there over a local connection, and the owner skips it if it has seen it.
+- **The settings are totals.** The page budget, the download slots and `--max-rate` are split evenly, so the limits that suit your network still hold.
+- **Knowing when it's over is the tricky part.** A worker with nothing to do may get a link a moment later. The coordinator ends the crawl only after asking everyone twice in a row and hearing that all are idle, every link sent has arrived, and nothing was sent in between (Mattern's four-counter method).
+- **Ctrl-C loses nothing:** links on their way between workers still arrive and are counted before the workers finish.
+- **Crashes are clean:** if a worker dies, the others finish their downloads and stop, and the error names it. If the coordinator dies, the workers stop by themselves.
+
+Limits: copies of a page are only spotted within one worker's sites, and a worker that runs out of links doesn't take over another's share of the budget.
+
 ## Results
 
 Measured on one laptop (32 cores, under WSL), never estimated.
@@ -116,6 +137,23 @@ Measured on one laptop (32 cores, under WSL), never estimated.
 
 - **Few slots: a simple limit.** A slot handles one page at a time and an answer takes about 0.11 s, so 64 slots can't do more than 64 ÷ 0.11 ≈ 580 pages a second (Little's law). Measured: 542.
 - **1,024 slots: politeness is the limit.** For 27 of the 30 seconds, a slot was free but no site was allowed yet. The rest of the gap is the rule itself: each site waits after its answer, not from when it was asked.
+
+### Splitting between workers, on the fake web
+
+Measured later on the same laptop, under native Linux.
+
+**On one machine, more workers don't make it faster.** One process already keeps the whole machine busy, so 4 workers give 12,695 pages a second in raw mode against 13,029 for one process, and 79.2% of the politeness limit against 79.6%. Splitting costs almost nothing, but it only pays off when it adds hardware.
+
+**With more hardware, it grows.** Each worker here gets 2 CPU cores of its own, like adding small machines one by one (raw mode, the median of 3 runs):
+
+| Workers | CPU cores | Pages/s | Speed-up |
+|---:|---:|---:|---:|
+| 1 | 2 | 2,019 | 1× |
+| 2 | 4 | 3,583 | 1.8× |
+| 4 | 8 | 6,075 | 3.0× |
+| 8 | 16 | 9,796 | 4.9× |
+
+It falls short of 8× because all the cores share one chip's memory and power, not because of the links: a fake web with no links between sites, so nothing for the workers to send each other, gives the same 4.9×.
 
 ### What profiling found
 
@@ -164,18 +202,24 @@ mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://examp
 # The same, opening at most 60 new connections a second (for a router that struggles)
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --max-rate 60
 
+# The same crawl, split between 4 processes
+mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --workers 4
+
 # Serve the fake web, to point a crawl at it (prints a curl example)
 mccrawl mockweb --hosts 10000 --port 8080
 
 # Speed tests against the fake web
 mccrawl bench --mode raw --concurrency 64,256,1024
 mccrawl bench --mode polite
+mccrawl bench --mode raw --workers 1,2,4,8 --concurrency 256
 
 # Check a crawl's web archive with an independent library
 uv run --with warcio python tests/warc_check.py ~/mccrawl-data/run-<id>
 ```
 
 A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fetch: title, text, links, fingerprints) and `report.json` (the numbers above) to `~/mccrawl-data/` unless `--out` says otherwise. Ctrl-C stops it gracefully and still saves everything; a second Ctrl-C quits at once. `--theme mocha` switches the colors.
+
+With `--workers N`, each worker writes its own `worker-0/`, `worker-1/`, … with all of these files, and the `report.json` next to them adds them up. To read every row: `cat run-<id>/worker-*/pages.jsonl`.
 
 ## The plan
 
@@ -186,7 +230,7 @@ Each part gets its own design, plan and build.
 ```mermaid
 flowchart LR
     SP1["1 · Core crawler<br/>fast and polite<br/>(done)"]:::done
-    SP2["2 · Scale out<br/>split the crawl across<br/>many machines"]
+    SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(under way)"]
     SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages"]
     SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser"]
     SP5["5 · Search<br/>rate page quality, search<br/>the crawl by meaning"]

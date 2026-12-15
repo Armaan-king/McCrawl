@@ -35,6 +35,31 @@ fn default_concurrency_is_the_home_network_limit() {
     );
 }
 
+/// The settings travel to worker processes as JSON.
+#[test]
+fn settings_survive_a_trip_through_json() {
+    let seeds = parse_seeds("https://example.com/?q=%22\nhttp://b.test:81/ü").0;
+    let cfg = CrawlConfig {
+        budget: u64::MAX,
+        concurrency: 7,
+        per_host_cap: 3,
+        min_delay: Duration::from_nanos(1_234_567_891),
+        delay_factor: 0.1 + 0.2,
+        user_agent: "McCrawl/0.1 (+a\"b)".into(),
+        robots_agent: "x".into(),
+        resolve: vec![("b.test".into(), SocketAddr::from(([127, 0, 0, 1], 81)))],
+        max_body: 5,
+        robots_retry: Duration::from_millis(50),
+        grace: Duration::ZERO,
+        warc_rotate_at: 9,
+        max_rate: Some(0.3),
+        outage_pause: Duration::from_micros(7),
+        ..CrawlConfig::new(seeds, PathBuf::from("/out put/ü"))
+    };
+    let back: CrawlConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(format!("{back:?}"), format!("{cfg:?}"));
+}
+
 fn out_dir(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("mccrawl-crawler-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
@@ -574,7 +599,10 @@ async fn follows_redirects_retries_failures_and_obeys_robots_and_nofollow() {
     assert_eq!(r.status, status);
     assert_eq!(r.pages, 35);
     // connect: 3 tries of retry.test's refused URL, then deadnet.test's 5 before it's dropped.
-    assert_eq!(r.errors, BTreeMap::from([("connect", 8), ("other", 1)]));
+    assert_eq!(
+        r.errors,
+        BTreeMap::from([("connect".into(), 8), ("other".into(), 1)])
+    );
     // robots.txt: 5 hosts once, norobots.test 3 times.
     assert_eq!(
         (r.retries, r.redirects, r.non_html, r.robots_fetches),
@@ -1149,7 +1177,10 @@ async fn a_network_outage_pauses_the_crawl_at_no_cost() {
     assert_eq!((r.outages, r.pages, r.frontier.dead_hosts), (1, 60, 0));
     // Only the 16 failures that revealed the outage count (each retried once it was over); any
     // fetch still running when it was noticed was excused.
-    assert_eq!(r.errors, BTreeMap::from([("connect", 16 + r.excused)]));
+    assert_eq!(
+        r.errors,
+        BTreeMap::from([("connect".into(), 16 + r.excused)])
+    );
     assert_eq!(r.retries, 16);
     // Paused from ~300 ms (the first page fetches) until a probe connected after the 900 ms.
     assert!(

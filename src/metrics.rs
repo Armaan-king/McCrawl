@@ -4,11 +4,11 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{frontier::FrontierStats, store::StoreSummary};
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Tally {
     /// Page fetches that got a response, whatever the status.
     pub pages: u64,
@@ -16,7 +16,7 @@ pub struct Tally {
     pub bytes: u64,
     pub status: BTreeMap<u16, u64>,
     /// Failed fetches by `FetchError::kind`.
-    pub errors: BTreeMap<&'static str, u64>,
+    pub errors: BTreeMap<String, u64>,
     pub retries: u64,
     pub redirects: u64,
     pub non_html: u64,
@@ -43,7 +43,7 @@ pub struct Report {
     pub pages_per_sec: f64,
     pub bytes: u64,
     pub status: BTreeMap<u16, u64>,
-    pub errors: BTreeMap<&'static str, u64>,
+    pub errors: BTreeMap<String, u64>,
     pub retries: u64,
     pub redirects: u64,
     pub non_html: u64,
@@ -54,12 +54,112 @@ pub struct Report {
     pub excused: u64,
     pub latency_p50_ms: u32,
     pub latency_p99_ms: u32,
-    /// User + system CPU of the whole process. `None` off Linux.
+    /// User + system CPU of the whole process, or of all of them. `None` off Linux.
     pub cpu_secs: Option<f64>,
-    /// Peak resident memory in MiB. `None` off Linux.
+    /// Peak resident memory in MiB; with several processes, the sum of their peaks. `None` off
+    /// Linux.
     pub peak_rss_mb: Option<f64>,
     pub frontier: FrontierStats,
     pub store: StoreSummary,
+}
+
+// -----------------------------------------------------------------------------
+
+/// Everything a finished crawl counted, which `report` sums up. Workers send theirs to the
+/// coordinator, which adds them up first: percentiles can't be added, but latencies can.
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct Totals {
+    pub wall: Duration,
+    pub tally: Tally,
+    pub frontier: FrontierStats,
+    pub store: StoreSummary,
+    pub cpu_secs: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
+}
+
+// -----------------------------------------------------------------------------
+
+impl Totals {
+    /// Adds another worker's counts. The wall time stays: they ran side by side.
+    pub fn add(&mut self, other: Totals) {
+        let (t, o) = (&mut self.tally, other.tally);
+        t.pages += o.pages;
+        t.bytes += o.bytes;
+        add_counts(&mut t.status, o.status);
+        add_counts(&mut t.errors, o.errors);
+        t.retries += o.retries;
+        t.redirects += o.redirects;
+        t.non_html += o.non_html;
+        t.robots_fetches += o.robots_fetches;
+        t.latencies_ms.extend(o.latencies_ms);
+        t.idle_slot += o.idle_slot;
+        t.outages += o.outages;
+        t.outage += o.outage;
+        t.excused += o.excused;
+        add_frontier(&mut self.frontier, &other.frontier);
+        let (s, o) = (&mut self.store, other.store);
+        s.records += o.records;
+        s.warc_records += o.warc_records;
+        s.warc_files += o.warc_files;
+        s.exact_dups += o.exact_dups;
+        s.near_dups += o.near_dups;
+        self.cpu_secs = add_usage(self.cpu_secs, other.cpu_secs);
+        self.peak_rss_mb = add_usage(self.peak_rss_mb, other.peak_rss_mb);
+    }
+
+    // -------------------------------------------------------------------------
+
+    pub fn report(self) -> Report {
+        let mut tally = self.tally;
+        tally.latencies_ms.sort_unstable();
+        Report {
+            wall_secs: self.wall.as_secs_f64(),
+            pages: tally.pages,
+            pages_per_sec: per_sec(tally.pages, self.wall),
+            bytes: tally.bytes,
+            status: tally.status,
+            errors: tally.errors,
+            retries: tally.retries,
+            redirects: tally.redirects,
+            non_html: tally.non_html,
+            robots_fetches: tally.robots_fetches,
+            idle_slot_secs: tally.idle_slot.as_secs_f64(),
+            outages: tally.outages,
+            outage_secs: tally.outage.as_secs_f64(),
+            excused: tally.excused,
+            latency_p50_ms: percentile(&tally.latencies_ms, 0.5),
+            latency_p99_ms: percentile(&tally.latencies_ms, 0.99),
+            cpu_secs: self.cpu_secs,
+            peak_rss_mb: self.peak_rss_mb,
+            frontier: self.frontier,
+            store: self.store,
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+fn add_counts<K: Ord>(to: &mut BTreeMap<K, u64>, from: BTreeMap<K, u64>) {
+    for (k, n) in from {
+        *to.entry(k).or_default() += n;
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+fn add_frontier(to: &mut FrontierStats, from: &FrontierStats) {
+    to.hosts += from.hosts;
+    to.dead_hosts += from.dead_hosts;
+    to.queued += from.queued;
+    to.dropped_disallowed += from.dropped_disallowed;
+    to.dropped_cap += from.dropped_cap;
+    to.dropped_dead += from.dropped_dead;
+}
+
+// -----------------------------------------------------------------------------
+
+fn add_usage(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    a.zip(b).map(|(a, b)| a + b).or(a).or(b)
 }
 
 // -----------------------------------------------------------------------------
@@ -76,34 +176,15 @@ impl Tally {
 
     // -------------------------------------------------------------------------
 
-    pub fn report(
-        mut self,
-        wall: Duration,
-        frontier: FrontierStats,
-        store: StoreSummary,
-    ) -> Report {
-        self.latencies_ms.sort_unstable();
-        Report {
-            wall_secs: wall.as_secs_f64(),
-            pages: self.pages,
-            pages_per_sec: per_sec(self.pages, wall),
-            bytes: self.bytes,
-            status: self.status,
-            errors: self.errors,
-            retries: self.retries,
-            redirects: self.redirects,
-            non_html: self.non_html,
-            robots_fetches: self.robots_fetches,
-            idle_slot_secs: self.idle_slot.as_secs_f64(),
-            outages: self.outages,
-            outage_secs: self.outage.as_secs_f64(),
-            excused: self.excused,
-            latency_p50_ms: percentile(&self.latencies_ms, 0.5),
-            latency_p99_ms: percentile(&self.latencies_ms, 0.99),
-            cpu_secs: cpu_secs(),
-            peak_rss_mb: peak_rss_mb(),
+    /// Closes the books at the end of a crawl, with this process's CPU and peak memory.
+    pub fn totals(self, wall: Duration, frontier: FrontierStats, store: StoreSummary) -> Totals {
+        Totals {
+            wall,
+            tally: self,
             frontier,
             store,
+            cpu_secs: cpu_secs(),
+            peak_rss_mb: peak_rss_mb(),
         }
     }
 
@@ -136,6 +217,9 @@ impl Tally {
             stopping,
             paused,
             saving: false,
+            cpu_secs: cpu_secs(),
+            peak_rss_mb: peak_rss_mb(),
+            links: Links::default(),
         }
     }
 }
@@ -144,7 +228,7 @@ impl Tally {
 pub const RECENT: usize = 1024;
 
 /// A running crawl as the live display sees it, sent a few times a second.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Progress {
     pub elapsed: Duration,
     /// Page fetches that got a response, whatever the status.
@@ -166,6 +250,62 @@ pub struct Progress {
     /// The last snapshot: fetching is over, and the parse pool and the store are writing what
     /// is left, which can take seconds.
     pub saving: bool,
+    /// CPU and peak memory so far, as in `Report`.
+    pub cpu_secs: Option<f64>,
+    pub peak_rss_mb: Option<f64>,
+    /// Only in a crawl split between workers.
+    pub links: Links,
+}
+
+// -----------------------------------------------------------------------------
+
+/// What the coordinator needs from each worker to tell when the whole crawl is over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Links {
+    /// Nothing left to do here, unless another worker sends URLs.
+    pub idle: bool,
+    /// URLs sent to and received from the other workers so far.
+    pub sent: u64,
+    pub received: u64,
+    /// The last poll this answers.
+    pub poll: u64,
+}
+
+// -----------------------------------------------------------------------------
+
+impl Progress {
+    /// The whole crawl, from every worker's latest snapshot. The percentiles are stand-ins (the
+    /// mean p50 and the worst p99); the report's are exact.
+    pub fn sum(parts: &[Progress], elapsed: Duration) -> Progress {
+        let mut all = Progress {
+            elapsed,
+            stopping: parts.iter().any(|p| p.stopping),
+            // Down for everyone who still has something to fetch.
+            paused: parts.iter().any(|p| p.paused)
+                && parts.iter().all(|p| p.paused || p.links.idle),
+            saving: !parts.is_empty() && parts.iter().all(|p| p.saving),
+            ..Default::default()
+        };
+        let (mut p50s, mut answering) = (0u64, 0u64);
+        for p in parts {
+            all.pages += p.pages;
+            all.errors += p.errors;
+            all.bytes += p.bytes;
+            add_counts(&mut all.status, p.status.clone());
+            all.retries += p.retries;
+            all.in_flight += p.in_flight;
+            if p.pages > 0 {
+                p50s += u64::from(p.recent_p50_ms);
+                answering += 1;
+            }
+            all.recent_p99_ms = all.recent_p99_ms.max(p.recent_p99_ms);
+            add_frontier(&mut all.frontier, &p.frontier);
+            all.cpu_secs = add_usage(all.cpu_secs, p.cpu_secs);
+            all.peak_rss_mb = add_usage(all.peak_rss_mb, p.peak_rss_mb);
+        }
+        all.recent_p50_ms = (p50s / answering.max(1)) as u32;
+        all
+    }
 }
 
 // -----------------------------------------------------------------------------

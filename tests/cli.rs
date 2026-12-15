@@ -178,6 +178,7 @@ fn help_lists_every_command_and_flag() {
         "--per-host-cap",
         "--min-delay-ms",
         "--max-rate",
+        "--workers",
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
@@ -202,7 +203,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         mccrawl(&args)
     };
     // Usage errors: clap's exit code 2.
-    let usage: [&[&str]; 14] = [
+    let usage: [&[&str]; 16] = [
         &[],
         &["--contact", CONTACT, "--budget", "0"],
         &["--contact", CONTACT, "--budget", "-1"],
@@ -215,6 +216,8 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--contact", CONTACT, "--max-rate", "1000001"],
         &["--contact", CONTACT, "--max-rate", "NaN"],
         &["--contact", CONTACT, "--max-rate", "fast"],
+        &["--contact", CONTACT, "--workers", "0"],
+        &["--contact", CONTACT, "--workers", "257"],
         &["--contact", CONTACT, "--theme", "neon"],
         &["--contact", CONTACT, "--bogus"],
     ];
@@ -241,6 +244,14 @@ fn crawl_refuses_bad_input_before_creating_anything() {
     ]);
     assert_eq!(missing.status.code(), Some(1));
     assert!(text(&missing.stderr).contains("error: can't read the seeds file"));
+    let o = crawl(&["--contact", CONTACT, "--workers", "9", "--concurrency", "8"]);
+    assert_eq!(o.status.code(), Some(1));
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("error: 9 workers need at least 9 slots"),
+        "{err}"
+    );
+    assert!(!out.exists());
     std::fs::write(&seeds, "# nothing usable\nftp://x.com/\nexample.com\n").unwrap();
     let o = crawl(&["--contact", CONTACT]);
     let err = text(&o.stderr);
@@ -341,6 +352,28 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
     assert_eq!(config["max_rate"], 1000.0);
     let rows = std::fs::read_to_string(out.join("pages.jsonl")).unwrap();
     assert_eq!(rows.lines().count(), 3);
+
+    // Split between 2 workers: the same pages (one site, so one of them does it all).
+    let split = d.join("split");
+    let mut args2 = args.to_vec();
+    args2[6] = s(&split);
+    args2.extend(["--workers", "2"]);
+    let o = mccrawl(&args2);
+    let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{stderr}");
+    assert!(stderr.contains(" · 7 slots · 2 workers · out "), "{stderr}");
+    for want in [
+        "✓ done",
+        "3 pages",
+        "worker-0 to worker-1 · report.json · 2 WARC files",
+    ] {
+        assert!(stdout.contains(want), "{want:?} missing from:\n{stdout}");
+    }
+    let report = json(&split.join("report.json"));
+    assert_eq!(
+        (&report["pages"], &report["config"]["workers"]),
+        (&3.into(), &2.into())
+    );
 
     // Without --out: a new run directory under $HOME/mccrawl-data, shown with `~`.
     let home = d.join("home");
@@ -544,11 +577,14 @@ fn bench_runs_each_concurrency_and_writes_bench_json() {
     let table: Vec<&str> = stdout.lines().collect();
     assert_eq!(
         table[0],
-        "| slots | pages/s | p50 ms | p99 ms | CPU s | peak RSS MiB |"
+        "| workers | slots | pages/s | p50 ms | p99 ms | CPU s | peak RSS MiB |"
     );
     assert_eq!(table.len(), 5, "{stdout}");
     for (line, slots) in table[2..].iter().zip(["2", "4", "4"]) {
-        assert!(line.starts_with(&format!("| {slots:>5} |")), "{line}");
+        assert!(
+            line.starts_with(&format!("|       1 | {slots:>5} |")),
+            "{line}"
+        );
     }
     assert_eq!(stderr.matches("✓ ").count(), 3, "{stderr}");
     let bench = json(&out.join("bench.json"));
@@ -574,11 +610,50 @@ fn bench_runs_each_concurrency_and_writes_bench_json() {
         assert!(run["ceiling_pct"].is_null() && run["stopped_early"] == false);
         let c = slots[i];
         assert!(
-            out.join(format!("{}-c{c}", i + 1))
+            out.join(format!("{}-w1-c{c}", i + 1))
                 .join("report.json")
                 .exists()
         );
     }
+    // Every number of workers with every concurrency.
+    let split = d.join("workers");
+    let o = mccrawl(&[
+        "bench",
+        "--hosts",
+        "20",
+        "--pages",
+        "40",
+        "--mode",
+        "raw",
+        "--concurrency",
+        "4,8",
+        "--workers",
+        "1,2",
+        "--out",
+        s(&split),
+    ]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let table = text(&o.stdout);
+    let rows: Vec<&str> = table.lines().skip(2).map(|l| &l[..19]).collect();
+    assert_eq!(
+        rows,
+        [
+            "|       1 |     4 |",
+            "|       1 |     8 |",
+            "|       2 |     4 |",
+            "|       2 |     8 |"
+        ]
+    );
+    let runs = json(&split.join("bench.json"))["runs"].clone();
+    for (i, run) in runs.as_array().unwrap().iter().enumerate() {
+        let fetched = run["pages"].as_u64().unwrap() + run["errors"].as_u64().unwrap();
+        assert_eq!(
+            (fetched, run["workers"].as_u64()),
+            (40, Some(i as u64 / 2 + 1))
+        );
+        assert!(run["cpu_secs"].as_f64().unwrap() >= 0.0);
+    }
+    assert!(split.join("3-w2-c4/worker-1/report.json").exists());
     // The same --out again is refused before anything runs.
     let again = mccrawl(&["bench", "--hosts", "20", "--pages", "40", "--out", s(&out)]);
     assert_eq!(again.status.code(), Some(1));
@@ -599,7 +674,7 @@ fn bench_runs_each_concurrency_and_writes_bench_json() {
         s(&out),
     ]);
     assert!(o.status.success(), "{}", text(&o.stderr));
-    assert!(text(&o.stdout).starts_with("| slots | pages/s | % of ceiling |"));
+    assert!(text(&o.stdout).starts_with("| workers | slots | pages/s | % of ceiling |"));
     let bench = json(&out.join("bench.json"));
     assert_eq!(bench["ceiling_pages_per_sec"], 8.5);
     let settings =
@@ -634,6 +709,6 @@ fn bench_runs_each_concurrency_and_writes_bench_json() {
         (&runs[0]["concurrency"], &runs[0]["stopped_early"]),
         (&Value::from(4), &Value::from(true))
     );
-    assert!(!out.join("2-c8").exists());
+    assert!(!out.join("2-w1-c8").exists());
     std::fs::remove_dir_all(&d).ok();
 }

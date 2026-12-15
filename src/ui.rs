@@ -665,7 +665,13 @@ impl Dashboard {
 
 /// The end card: what was fetched, then where it went. It isn't redrawn, so a long path may
 /// wrap.
-pub fn summary(k: &Paint, r: &Report, stopped_early: bool, out: &str) -> Vec<String> {
+pub fn summary(
+    k: &Paint,
+    r: &Report,
+    workers: usize,
+    stopped_early: bool,
+    out: &str,
+) -> Vec<String> {
     let pair = |v: String, l: &str| format!("{}{}", k.value(&v), k.label(l));
     let title = if stopped_early {
         k.warn("✓ stopped early")
@@ -676,6 +682,10 @@ pub fn summary(k: &Paint, r: &Report, stopped_early: bool, out: &str) -> Vec<Str
     let errors = r.errors.values().fold(0u64, |a, &n| a.saturating_add(n));
     let files = r.store.warc_files;
     let noun = if files == 1 { "file" } else { "files" };
+    let rows = match workers {
+        1 => "pages.jsonl".to_owned(),
+        n => format!("worker-0 to worker-{}", n - 1),
+    };
     vec![
         spread(&title, &k.value(&clock(wall))),
         String::new(),
@@ -700,7 +710,7 @@ pub fn summary(k: &Paint, r: &Report, stopped_early: bool, out: &str) -> Vec<Str
         format!("  {}{}", k.label("out     "), k.value(out)),
         format!(
             "          {}",
-            k.label(&format!("pages.jsonl · report.json · {files} WARC {noun}"))
+            k.label(&format!("{rows} · report.json · {files} WARC {noun}"))
         ),
     ]
 }

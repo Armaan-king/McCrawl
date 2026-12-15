@@ -15,6 +15,7 @@ use mccrawl::{
     metrics::{self, Progress, Report},
     mockweb::{self, MockConfig},
     ui::{self, Dashboard, Live, Paint, Theme},
+    workers,
 };
 use serde::Serialize;
 use tokio::sync::watch;
@@ -42,6 +43,9 @@ enum Command {
     Mockweb(MockArgs),
     /// Measure crawl speed against an in-process mock web
     Bench(BenchArgs),
+    /// One process of a crawl with `--workers`, run by that crawl
+    #[command(hide = true)]
+    Worker,
 }
 
 // -----------------------------------------------------------------------------
@@ -75,6 +79,9 @@ struct CrawlArgs {
     /// Most fetches started per second, each a new connection [default: no limit]
     #[arg(long, value_parser = rate)]
     max_rate: Option<f64>,
+    /// Processes to split the sites between; they share the budget, the slots and the rate
+    #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..=256))]
+    workers: u32,
 }
 
 // -----------------------------------------------------------------------------
@@ -114,6 +121,9 @@ struct BenchArgs {
     pages: u64,
     #[arg(long, value_enum, default_value_t = Mode::Polite)]
     mode: Mode,
+    /// Worker processes of each run, comma-separated; every concurrency runs with each
+    #[arg(long, value_delimiter = ',', default_values_t = [1], value_parser = value_parser!(u32).range(1..=256))]
+    workers: Vec<u32>,
     /// Concurrency of each run, comma-separated
     #[arg(long, value_delimiter = ',', default_values_t = [64, 256, 1024], value_parser = value_parser!(u32).range(1..))]
     concurrency: Vec<u32>,
@@ -137,6 +147,7 @@ enum Mode {
 /// One bench run, as written to `bench.json`.
 #[derive(Serialize)]
 struct BenchRun {
+    workers: u32,
     concurrency: u32,
     pages: u64,
     errors: u64,
@@ -158,12 +169,18 @@ struct BenchRun {
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     raise_fd_limit();
+    // No signal handlers here: the coordinator stops its workers, and killing one is a crash.
+    if let Command::Worker = cli.command {
+        workers::worker().await;
+        return ExitCode::SUCCESS;
+    }
     let result = match watch_signals() {
         Err(e) => Err(format!("can't watch for Ctrl-C: {e}").into()),
         Ok(stop) => match cli.command {
             Command::Crawl(a) => crawl(a, cli.theme, stop).await,
             Command::Mockweb(a) => serve_mock(a, cli.theme, stop).await,
             Command::Bench(a) => bench(a, cli.theme, stop).await,
+            Command::Worker => unreachable!("handled above"),
         },
     };
     match result {
@@ -202,7 +219,8 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         + &k.value(&ui::count(a.budget))
         + &k.label(" · ")
         + &k.value(&ui::count(a.concurrency.into()))
-        + &k.label(" slots");
+        + &k.label(" slots")
+        + &workers_fact(&k, a.workers);
     banner(
         &k,
         "crawl",
@@ -218,12 +236,29 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         user_agent,
         ..CrawlConfig::new(seeds, out.clone())
     };
-    let report = run_live(cfg, &stop, &k, "crawling")
+    let report = run_live(cfg, a.workers, &stop, &k, "crawling")
         .await
         .map_err(|e| explain(e, &out))?;
     let k_out = Paint::detect(theme, std::io::stdout().is_terminal());
-    print(&ui::summary(&k_out, &report, *stop.borrow(), &tilde(&out)));
+    let workers = a.workers as usize;
+    print(&ui::summary(
+        &k_out,
+        &report,
+        workers,
+        *stop.borrow(),
+        &tilde(&out),
+    ));
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+/// " · 4 workers", or nothing for an ordinary crawl.
+fn workers_fact(k: &Paint, workers: u32) -> String {
+    if workers == 1 {
+        return String::new();
+    }
+    k.label(" · ") + &k.value(&workers.to_string()) + &k.label(" workers")
 }
 
 // -----------------------------------------------------------------------------
@@ -300,7 +335,12 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
     let web = mockweb::start(mock.clone(), 0).await?;
 
     let mut runs = Vec::new();
-    for (i, &c) in a.concurrency.iter().enumerate() {
+    let plan = a.workers.iter().flat_map(|&w| {
+        let with = a.concurrency.iter();
+        with.map(move |&c| (w, c))
+    });
+    let total = a.workers.len() * a.concurrency.len();
+    for (i, (w, c)) in plan.enumerate() {
         if *stop.borrow() {
             break;
         }
@@ -314,18 +354,19 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
             delay_factor,
             user_agent: "McCrawl/0.1 (+bench)".into(),
             resolve: web.resolve_overrides(),
-            ..CrawlConfig::new(web.seeds(a.hosts), out.join(format!("{}-c{c}", i + 1)))
+            ..CrawlConfig::new(web.seeds(a.hosts), out.join(format!("{}-w{w}-c{c}", i + 1)))
         };
         let title = format!(
-            "bench · {} slots · {}/{}",
+            "bench{} · {} slots · {}/{total}",
+            workers_fact(&Paint::new(theme, false), w),
             ui::count(c.into()),
             i + 1,
-            a.concurrency.len()
         );
-        let r = run_live(cfg, &stop, &k, &title)
+        let r = run_live(cfg, w, &stop, &k, &title)
             .await
             .map_err(|e| explain(e, &out))?;
         let run = BenchRun {
+            workers: w,
             concurrency: c,
             pages: r.pages,
             errors: r.errors.values().sum(),
@@ -334,7 +375,7 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
             ceiling_pct: ceiling.map(|top| r.pages_per_sec / top * 100.0),
             latency_p50_ms: r.latency_p50_ms,
             latency_p99_ms: r.latency_p99_ms,
-            cpu_secs: cpu_before.zip(metrics::cpu_secs()).map(|(a, b)| b - a),
+            cpu_secs: cpu_before.zip(r.cpu_secs).map(|(a, b)| b - a),
             peak_rss_mb: r.peak_rss_mb,
             stopped_early: *stop.borrow(),
         };
@@ -346,7 +387,7 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
             "  {} {}{}{}{}{}{}{}\n",
             k.good("✓"),
             k.value(&ui::count(c.into())),
-            k.label(" slots · "),
+            k.label(" slots") + &workers_fact(&k, w) + &k.label(" · "),
             k.value(&format!("{:.1}", run.pages_per_sec)),
             k.label(" pages/s"),
             share,
@@ -373,7 +414,7 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         .open(out.join("bench.json"))?
         .write_all(&serde_json::to_vec_pretty(&json)?)?;
 
-    let mut head = vec!["slots", "pages/s"];
+    let mut head = vec!["workers", "slots", "pages/s"];
     if !raw {
         head.push("% of ceiling");
     }
@@ -382,7 +423,11 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
     let rows: Vec<Vec<String>> = runs
         .iter()
         .map(|r| {
-            let mut row = vec![r.concurrency.to_string(), format!("{:.1}", r.pages_per_sec)];
+            let mut row = vec![
+                r.workers.to_string(),
+                r.concurrency.to_string(),
+                format!("{:.1}", r.pages_per_sec),
+            ];
             if !raw {
                 row.push(opt(r.ceiling_pct, 1));
             }
@@ -402,10 +447,11 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
 
 // -----------------------------------------------------------------------------
 
-/// Runs a crawl and shows its progress on stderr: the live panel in a terminal, otherwise a
-/// plain line every few seconds.
+/// Runs a crawl, in this process or split between `workers`, and shows its progress on stderr:
+/// the live panel in a terminal, otherwise a plain line every few seconds.
 async fn run_live(
     mut cfg: CrawlConfig,
+    workers: u32,
     stop: &watch::Receiver<bool>,
     k: &Paint,
     title: &str,
@@ -414,7 +460,12 @@ async fn run_live(
     cfg.progress = Some(tx);
     let dash = Dashboard::new(*k, title, cfg.budget, cfg.concurrency);
     let view = tokio::spawn(show(rx, dash, k.color()));
-    let result = crawler::run(cfg, stopped(stop.clone())).await;
+    let stop = stopped(stop.clone());
+    let result = if workers == 1 {
+        crawler::run(cfg, stop).await
+    } else {
+        workers::run(cfg, workers as usize, &std::env::current_exe()?, stop).await
+    };
     let _ = view.await; // it ends once `run` has dropped the sender
     result
 }
@@ -437,7 +488,7 @@ async fn show(mut rx: watch::Receiver<Progress>, mut dash: Dashboard, live: bool
     // New numbers come 4 times a second; the spinner turns 10 times, so a long save at the
     // end doesn't look like a hang.
     let mut frames = tokio::time::interval(Duration::from_millis(100));
-    let mut last: Option<(Progress, Option<f64>)> = None;
+    let mut last: Option<Progress> = None;
     loop {
         tokio::select! {
             changed = rx.changed() => {
@@ -445,13 +496,13 @@ async fn show(mut rx: watch::Receiver<Progress>, mut dash: Dashboard, live: bool
                     break; // `run` returned; dropping `screen` erases the panel
                 }
                 let p = rx.borrow_and_update().clone();
-                dash.update(&p, metrics::cpu_secs());
-                last = Some((p, metrics::peak_rss_mb()));
+                dash.update(&p, p.cpu_secs);
+                last = Some(p);
             }
             _ = frames.tick() => dash.tick(),
         }
-        if let Some((p, mem)) = &last {
-            let mut lines = dash.panel(p, *mem);
+        if let Some(p) = &last {
+            let mut lines = dash.panel(p, p.peak_rss_mb);
             if !ui::fits(lines.len()) {
                 lines = vec![dash.line(p)];
             }

@@ -6,6 +6,8 @@ pub mod metrics;
 pub mod mockweb;
 pub mod parse;
 pub mod robots;
+pub mod shard;
 pub mod store;
 pub mod ui;
 pub mod urlnorm;
+pub mod workers;

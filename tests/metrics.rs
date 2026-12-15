@@ -1,12 +1,15 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     hint::black_box,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use mccrawl::{
     frontier::FrontierStats,
-    metrics::{Tally, cpu_secs, parse_cpu_secs, parse_vmhwm_kb, peak_rss_mb, percentile},
+    metrics::{
+        Links, Progress, Tally, Totals, cpu_secs, parse_cpu_secs, parse_vmhwm_kb, peak_rss_mb,
+        percentile,
+    },
     store::StoreSummary,
 };
 use serde_json::Value;
@@ -134,31 +137,45 @@ fn cpu_time_parsing() {
 
 #[test]
 fn live_readers_track_this_process() {
-    let kb = || parse_vmhwm_kb(&std::fs::read_to_string("/proc/self/status").unwrap()).unwrap();
-    let (kb0, rss0, kb1) = (kb(), peak_rss_mb().expect("VmHWM on Linux"), kb());
-    assert!(
-        kb0 as f64 / 1024.0 <= rss0 && rss0 <= kb1 as f64 / 1024.0,
-        "MiB of VmHWM: {rss0}"
-    );
-    assert!(rss0 > 0.0 && rss0 < 100_000.0, "{rss0}");
+    // Newer kernels (seen on 7.3) count RSS per CPU, in batches of up to 64 pages on 32 CPUs, so
+    // a reading can be off by 8 MiB. Twice that is still far from the 64 MiB measured here.
+    let slack = 16.0;
+    let rss0 = peak_rss_mb().expect("VmHWM on Linux");
     // 64 MiB actually written to (vec! of a nonzero byte fills every page)...
     let big = black_box(vec![1u8; 64 << 20]);
     let rss1 = peak_rss_mb().unwrap();
-    assert!(rss1 >= rss0 + 60.0, "{rss0} -> {rss1}");
+    assert!(rss1 >= rss0 + 64.0 - slack, "{rss0} -> {rss1}");
+    let kb = parse_vmhwm_kb(&std::fs::read_to_string("/proc/self/status").unwrap()).unwrap();
+    assert!(
+        (rss1 - kb as f64 / 1024.0).abs() < slack,
+        "{rss1} MiB, but VmHWM is {kb} kB"
+    );
     drop(big);
-    // A high-water mark stays up after the memory is freed (VmRSS would fall by 64 MiB). Newer
-    // kernels (seen on 7.3) count RSS per CPU, so VmHWM can dip by ~150 kB after a free: allow 1 MiB.
+    // A high-water mark stays up after the memory is freed (VmRSS would fall by 64 MiB).
     let rss2 = peak_rss_mb().unwrap();
     assert!(
-        rss2 >= rss1 - 1.0,
+        rss2 >= rss1 - slack,
         "the high-water mark fell: {rss1} -> {rss2}"
     );
 
-    // ...and 300 ms of CPU work.
+    // ...and 300 ms of CPU work, as the kernel counts it for this thread: on a busy machine it
+    // takes longer than 300 ms.
+    let worked = || {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime only fills in the timespec it is given.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) },
+            0
+        );
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    };
     let cpu0 = cpu_secs().expect("/proc/self/stat on Linux");
-    let start = Instant::now();
+    let start = worked();
     let mut x = 0u64;
-    while start.elapsed() < ms(300) {
+    while worked() < start + ms(300) {
         x = black_box(x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1));
     }
     let cpu1 = cpu_secs().unwrap();
@@ -187,8 +204,8 @@ fn report_carries_every_count() {
         t.page(200, 100, ms(l)); // out of order on purpose
     }
     t.page(503, 0, ms(5));
-    t.errors.insert("timeout", 2);
-    t.errors.insert("connect", 1);
+    t.errors.insert("timeout".into(), 2);
+    t.errors.insert("connect".into(), 1);
     (t.retries, t.redirects, t.non_html, t.robots_fetches) = (3, 4, 5, 6);
     t.idle_slot = ms(1500);
     (t.outages, t.outage, t.excused) = (2, ms(2500), 14);
@@ -207,7 +224,7 @@ fn report_carries_every_count() {
         exact_dups: 2,
         near_dups: 3,
     };
-    let r = t.report(Duration::from_secs(2), f, s);
+    let r = t.totals(Duration::from_secs(2), f, s).report();
 
     assert_eq!(
         (r.wall_secs, r.pages, r.pages_per_sec, r.bytes),
@@ -216,7 +233,10 @@ fn report_carries_every_count() {
     // Sorted: 5 10 20 30 40 50 60 70 80 90 1000. Ranks ceil(5.5) = 6 and ceil(10.89) = 11.
     assert_eq!((r.latency_p50_ms, r.latency_p99_ms), (50, 1000));
     assert_eq!(r.status, BTreeMap::from([(200, 10), (503, 1)]));
-    assert_eq!(r.errors, BTreeMap::from([("connect", 1), ("timeout", 2)]));
+    assert_eq!(
+        r.errors,
+        BTreeMap::from([("connect".into(), 1), ("timeout".into(), 2)])
+    );
     assert_eq!(
         (r.retries, r.redirects, r.non_html, r.robots_fetches),
         (3, 4, 5, 6)
@@ -283,22 +303,26 @@ fn report_carries_every_count() {
 
 #[test]
 fn an_empty_or_instant_crawl_reports_zeros_not_nulls() {
-    let r = Tally::default().report(
-        Duration::ZERO,
-        FrontierStats::default(),
-        StoreSummary::default(),
-    );
+    let r = Tally::default()
+        .totals(
+            Duration::ZERO,
+            FrontierStats::default(),
+            StoreSummary::default(),
+        )
+        .report();
     assert_eq!(
         (r.pages, r.pages_per_sec, r.latency_p50_ms, r.latency_p99_ms),
         (0, 0.0, 0, 0)
     );
     let mut t = Tally::default();
     t.page(200, 1, ms(1));
-    let r = t.report(
-        Duration::ZERO,
-        FrontierStats::default(),
-        StoreSummary::default(),
-    );
+    let r = t
+        .totals(
+            Duration::ZERO,
+            FrontierStats::default(),
+            StoreSummary::default(),
+        )
+        .report();
     assert_eq!(r.pages_per_sec, 0.0, "not infinity");
     let j = serde_json::to_value(&r).unwrap();
     assert_eq!(
@@ -317,8 +341,8 @@ fn progress_snapshot_has_every_count_and_only_recent_latencies() {
     for v in (1..=1024).rev() {
         t.page(if v % 2 == 0 { 200 } else { 404 }, 2, ms(v));
     }
-    t.errors.insert("timeout", 2);
-    t.errors.insert("connect", 3);
+    t.errors.insert("timeout".into(), 2);
+    t.errors.insert("connect".into(), 3);
     t.retries = 4;
     let f = FrontierStats {
         hosts: 12,
@@ -373,4 +397,134 @@ fn progress_snapshot_has_every_count_and_only_recent_latencies() {
         (p.pages, p.errors, p.recent_p50_ms, p.recent_p99_ms),
         (0, 0, 0, 0)
     );
+}
+
+#[test]
+fn totals_of_several_workers_add_up_to_one_report() {
+    let part = |pages: &[u64], errors: &[(&str, u64)], n: u64| {
+        let mut t = Tally::default();
+        for &v in pages {
+            t.page(if v % 2 == 0 { 200 } else { 404 }, 10, ms(v));
+        }
+        for (kind, n) in errors {
+            t.errors.insert((*kind).into(), *n);
+        }
+        (t.retries, t.redirects, t.non_html) = (n, 2 * n, 3 * n);
+        (t.robots_fetches, t.outages, t.excused) = (4 * n, 5 * n, 6 * n);
+        (t.idle_slot, t.outage) = (ms(100 * n), ms(200 * n));
+        let k = n as usize;
+        let frontier = FrontierStats {
+            hosts: 10 * k,
+            dead_hosts: k,
+            queued: 100 * k,
+            dropped_disallowed: 7 * n,
+            dropped_cap: 8 * n,
+            dropped_dead: 9 * n,
+        };
+        let store = StoreSummary {
+            records: 10 * n,
+            warc_records: 11 * n,
+            warc_files: n as u32,
+            exact_dups: 12 * n,
+            near_dups: 13 * n,
+        };
+        let totals = t.totals(ms(1000 * n), frontier, store);
+        Totals {
+            cpu_secs: (n == 1).then_some(1.5),
+            peak_rss_mb: Some(50.0 * n as f64),
+            ..totals
+        }
+    };
+    let mut all = part(&[2, 4], &[("timeout", 1)], 1);
+    // Through JSON, as they travel from a worker to the coordinator.
+    let sent = serde_json::to_string(&part(&[1, 3, 100], &[("timeout", 2), ("connect", 5)], 2));
+    all.add(serde_json::from_str(&sent.unwrap()).unwrap());
+    let r = all.report();
+    assert_eq!((r.pages, r.bytes), (5, 50));
+    assert_eq!(r.status, BTreeMap::from([(200, 3), (404, 2)]));
+    assert_eq!(
+        r.errors,
+        BTreeMap::from([("connect".into(), 5), ("timeout".into(), 3)])
+    );
+    assert_eq!((r.retries, r.redirects, r.non_html), (3, 6, 9));
+    assert_eq!((r.robots_fetches, r.outages, r.excused), (12, 15, 18));
+    assert!((r.idle_slot_secs - 0.3).abs() < 1e-9 && (r.outage_secs - 0.6).abs() < 1e-9);
+    // Exact percentiles over everyone's pages; the two ran side by side, so one wall time.
+    assert_eq!((r.latency_p50_ms, r.latency_p99_ms), (3, 100));
+    assert_eq!((r.wall_secs, r.pages_per_sec), (1.0, 5.0));
+    let f = &r.frontier;
+    assert_eq!((f.hosts, f.dead_hosts, f.queued), (30, 3, 300));
+    assert_eq!(
+        (f.dropped_disallowed, f.dropped_cap, f.dropped_dead),
+        (21, 24, 27)
+    );
+    let s = &r.store;
+    assert_eq!((s.records, s.warc_records, s.warc_files), (30, 33, 3));
+    assert_eq!((s.exact_dups, s.near_dups), (36, 39));
+    // A worker that can't tell its CPU time doesn't hide the others'.
+    assert_eq!((r.cpu_secs, r.peak_rss_mb), (Some(1.5), Some(150.0)));
+}
+
+#[test]
+fn progress_of_several_workers_adds_up() {
+    let part = |n: u64| Progress {
+        elapsed: ms(77),
+        pages: n,
+        errors: 2 * n,
+        bytes: 3 * n,
+        status: BTreeMap::from([(200, n), (200 + n as u16, 1)]),
+        retries: 4 * n,
+        in_flight: 5 * n as usize,
+        recent_p50_ms: 100 * n as u32,
+        recent_p99_ms: 1000 * n as u32,
+        frontier: FrontierStats {
+            hosts: n as usize,
+            queued: 2 * n as usize,
+            ..Default::default()
+        },
+        cpu_secs: Some(n as f64),
+        peak_rss_mb: Some(10.0 * n as f64),
+        ..Default::default()
+    };
+    let all = Progress::sum(&[part(1), part(3), part(0)], ms(5000));
+    assert_eq!((all.elapsed, all.pages, all.errors), (ms(5000), 4, 8));
+    assert_eq!((all.bytes, all.retries, all.in_flight), (12, 16, 20));
+    assert_eq!(all.status, BTreeMap::from([(200, 5), (201, 1), (203, 1)]));
+    // The mean p50 of the workers with pages, and the worst p99.
+    assert_eq!((all.recent_p50_ms, all.recent_p99_ms), (200, 3000));
+    assert_eq!((all.frontier.hosts, all.frontier.queued), (4, 8));
+    assert_eq!((all.cpu_secs, all.peak_rss_mb), (Some(4.0), Some(40.0)));
+    assert!(!all.stopping && !all.paused && !all.saving);
+
+    let state = |stopping, paused, saving, idle| Progress {
+        stopping,
+        paused,
+        saving,
+        links: Links {
+            idle,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let sum = |parts: &[Progress]| {
+        let p = Progress::sum(parts, ms(1));
+        (p.stopping, p.paused, p.saving)
+    };
+    let (busy, idle) = (
+        state(false, false, false, false),
+        state(false, false, false, true),
+    );
+    let (stopping, paused) = (
+        state(true, false, false, false),
+        state(false, true, false, false),
+    );
+    let saving = state(false, false, true, false);
+    // Stopping as soon as one is; paused only if nobody can fetch; saving once all are.
+    assert_eq!(sum(&[busy.clone(), stopping]), (true, false, false));
+    assert_eq!(sum(&[busy.clone(), paused.clone()]), (false, false, false));
+    assert_eq!(sum(&[idle.clone(), paused]), (false, true, false));
+    assert_eq!(sum(&[idle.clone(), idle]), (false, false, false));
+    assert_eq!(sum(&[busy, saving.clone()]), (false, false, false));
+    assert_eq!(sum(&[saving.clone(), saving]), (false, false, true));
+    assert_eq!(sum(&[]), (false, false, false));
 }

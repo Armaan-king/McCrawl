@@ -1,7 +1,7 @@
-//! The politeness proof: a crawl of 1,000 mock hosts, checked from the server's side, with no
-//! slack. The crawler and the mock run in one process on one monotonic clock, so every request
-//! to a host must arrive at least this long after the one before it: that request's response
-//! time, plus the whole delay it earned. That delay is:
+//! The politeness proof: a crawl of 1,000 mock hosts, by one process and split between 4
+//! workers, checked from the server's side, with no slack. Arrivals are timed on one monotonic
+//! clock, so every request to a host must arrive at least this long after the one before it:
+//! that request's response time, plus the whole delay it earned. That delay is:
 //! - after a page or robots.txt: the larger of the minimum delay, the site's Crawl-delay and
 //!   k × the response time; after a 429, at least its Retry-After;
 //! - after robots.txt failed for the n-th time: the robots retry × 2^(n-1).
@@ -11,8 +11,10 @@
 
 use mccrawl::crawler::{CrawlConfig, run};
 use mccrawl::mockweb::{self, Behavior, Hit, MockConfig};
+use mccrawl::workers;
 use std::collections::BTreeMap;
 use std::future::pending;
+use std::path::Path;
 use std::time::Duration;
 
 const HOSTS: u32 = 1000;
@@ -38,6 +40,15 @@ struct Seen {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn a_crawl_of_1000_hosts_never_breaks_politeness() {
+    prove(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn nor_does_one_split_between_4_workers() {
+    prove(4).await;
+}
+
+async fn prove(workers: usize) {
     // Responses take 1–60 ms, so k × the response time (5–300 ms) is sometimes above the
     // 200 ms minimum. Small pages keep parsing and archiving out of the way.
     let mock = MockConfig {
@@ -48,7 +59,10 @@ async fn a_crawl_of_1000_hosts_never_breaks_politeness() {
         ..Default::default()
     };
     let web = mockweb::start(mock.clone(), 0).await.unwrap();
-    let out = std::env::temp_dir().join(format!("mccrawl-politeness-{}", std::process::id()));
+    let out = std::env::temp_dir().join(format!(
+        "mccrawl-politeness-{workers}-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&out);
     let cfg = CrawlConfig {
         budget: BUDGET,
@@ -60,7 +74,14 @@ async fn a_crawl_of_1000_hosts_never_breaks_politeness() {
         resolve: web.resolve_overrides(),
         ..CrawlConfig::new(web.seeds(HOSTS), out.clone())
     };
-    let r = tokio::time::timeout(Duration::from_secs(120), run(cfg, pending()))
+    let crawl = async {
+        if workers == 1 {
+            return run(cfg, pending()).await;
+        }
+        let exe = Path::new(env!("CARGO_BIN_EXE_mccrawl"));
+        workers::run(cfg, workers, exe, pending()).await
+    };
+    let r = tokio::time::timeout(Duration::from_secs(120), crawl)
         .await
         .expect("the crawl did not finish")
         .unwrap();
