@@ -8,9 +8,9 @@ sway you. Every answer is saved at once: quit whenever you like and go on later.
 """
 import json
 import random
+import subprocess
 import sys
 import textwrap
-import webbrowser
 from pathlib import Path
 
 PAGES, MAX_PER_HOST = 300, 3
@@ -51,9 +51,12 @@ def main():
     pages = sample([json.loads(line) for line in source.open()])
     ratings = load(out)
     at = next((i for i, p in enumerate(pages) if p["url"] not in ratings), len(pages))
+    shown = None
     while at < len(pages):
         page = pages[at]
-        show(page, at + 1, len(pages))
+        if shown != at:
+            show(page, at + 1, len(pages))
+            shown = at
         try:
             answer = input("0-3, o = open in the browser, b = back, q = quit: ").strip().lower()
         except (EOFError, KeyboardInterrupt):
@@ -63,7 +66,9 @@ def main():
                 f.write(json.dumps({"url": page["url"], "band": page["band"], "rating": int(answer)}) + "\n")
             at += 1
         elif answer == "o":
-            webbrowser.open(page["url"])
+            # Quiet, and in a session of its own: no browser messages here, and Ctrl-C doesn't reach it.
+            subprocess.Popen(["xdg-open", page["url"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
         elif answer == "b":
             at = max(0, at - 1)
         elif answer == "q":
