@@ -335,6 +335,7 @@ flowchart TD
 src/        the crawler's code, one file per box above
 tests/      the tests, one file per code file
 seeds/      the starting sites for the real crawl
+ml/         Python: scoring and rating saved pages (part 3, just started)
 ```
 
 ## Running the tests

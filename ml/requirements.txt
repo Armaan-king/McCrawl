@@ -1,0 +1,7 @@
+numpy==2.5.5
+py3langid==0.4.0
+safetensors==0.8.0
+torch==2.15.0
+trafilatura==2.4.0
+transformers==5.27.1
+warcio==1.8.2
