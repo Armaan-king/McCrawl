@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** part 1 (the core crawler) is done. Part 2 (scaling out) is under way: a crawl can be [split between processes](#splitting-a-crawl-between-processes), [stopped or killed and resumed](#saving-and-resuming), and its to-do list lives on disk; trying all three on the real web is what's left. 227 tests. Results are [below](#results).
+> **Status:** parts 1 (the core crawler) and 2 (scaling out) are done: a crawl can be [split between processes](#splitting-a-crawl-between-processes) and [stopped or killed and resumed](#saving-and-resuming), and its to-do list lives on disk. Resuming is tested on the fake web, not yet on the real one. Next is part 3, choosing which links to follow. 227 tests. Results are [below](#results).
 
 ## How it works
 
@@ -217,6 +217,29 @@ What it shows:
 - **A bug it found:** the crawler kept connections open to reuse them for a site's next page. On the real web, reused connections often hung until the timeout. Side-by-side test crawls showed 15–22% timeouts with reuse and 5–7% without, while `curl` fetched the hung pages fine from the same machine. Now every fetch opens its own connection. Compared with the first real crawl, this one took 25% less time, gave up on 938 sites instead of 3,650, and used half the memory.
 - **The timeouts were the home router.** Later crawls with `ping` and DNS checks running alongside showed the whole connection dropping for 30–90 s at a time at 256 and 512 slots, with the router itself no longer answering. All three settings averaged about 65 pages a second, but 128 slots had no outages and 0.4% errors, so 128 is now the default. A server connection should handle more. Since then the crawler also pauses during a network outage instead of failing every download, and `--max-rate` can cap how many new connections it opens per second.
 
+### A real crawl, split between 4 workers
+
+The same 163 seeds and 30,000 fetches with 128 slots, under native Linux over a home connection. The one-process crawl ran three days earlier, with the build before part 2.
+
+| | One process | 4 workers |
+|---|---:|---:|
+| Time | 7 min 40 s | 8 min 33 s |
+| Pages a second, whole crawl | 65.0 | 58.1 |
+| Fetches a second, first 7 minutes | 66.3 | 65.0 |
+| Answers | 29,880 | 29,787 |
+| Pages in the web archive | 21,135 | 21,014 |
+| Websites found | 52,529 | 51,564 |
+| Errors | 120 (0.4%) | 279 (0.9%) |
+| Peak memory, all processes together | 600 MB | 674 MB |
+
+What it shows:
+- **The rules held.** No site was fetched by two workers, no page was saved twice, and no two page fetches from one site started less than a second apart. `warcio` reads all four web archives cleanly.
+- **On one home connection, splitting isn't faster.** The slots are a total, so 4 workers share the same 128. Splitting pays off with more hardware, not more processes.
+- **The slower end was the connection.** 201 of the 255 timeouts came in two bursts, about 5 and 7.5 minutes in; the second hit all four workers at once. Each worker noticed an outage and paused. The first worker also ran out of budget about 30 seconds before the last, because they don't share what's left.
+- **Some copies go unnoticed.** Each worker only compares its own pages: they found 247 of the 286 exact copies.
+
+Not measured: memory on a real crawl in one process, with the to-do list on disk.
+
 ## Using it
 
 Build once, with `cargo build --release`; the program is `mccrawl`.
@@ -259,7 +282,7 @@ Each part gets its own design, plan and build.
 ```mermaid
 flowchart LR
     SP1["1 · Core crawler<br/>fast and polite<br/>(done)"]:::done
-    SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(built; real crawls next)"]
+    SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(done)"]:::done
     SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages"]
     SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser"]
     SP5["5 · Search<br/>rate page quality, search<br/>the crawl by meaning"]
