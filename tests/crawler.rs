@@ -54,6 +54,8 @@ fn settings_survive_a_trip_through_json() {
         warc_rotate_at: 9,
         max_rate: Some(0.3),
         outage_pause: Duration::from_micros(7),
+        save_every: Duration::from_millis(250),
+        resume: true,
         ..CrawlConfig::new(seeds, PathBuf::from("/out put/ü"))
     };
     let back: CrawlConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
@@ -992,6 +994,13 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
         ),
     ];
     let mut bad = Vec::from(bad);
+    for save_every in [Duration::ZERO, day + Duration::from_nanos(1)] {
+        let cfg = CrawlConfig {
+            save_every,
+            ..base()
+        };
+        bad.push(("save_every", cfg));
+    }
     for rate in [0.0, 0.000_9, -1.0, 1e6 + 1.0, f64::NAN, f64::INFINITY] {
         let cfg = CrawlConfig {
             max_rate: Some(rate),
@@ -1012,6 +1021,7 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
         robots_retry: day,
         grace: day,
         outage_pause: day,
+        save_every: day,
         max_rate: Some(1e6),
         ..base()
     };

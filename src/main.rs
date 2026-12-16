@@ -11,6 +11,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 use mccrawl::{
+    checkpoint,
     crawler::{self, BoxError, CrawlConfig},
     metrics::{self, Progress, Report},
     mockweb::{self, MockConfig},
@@ -53,11 +54,17 @@ enum Command {
 #[derive(Args)]
 struct CrawlArgs {
     /// File with one seed URL per line; `#` starts a comment
-    #[arg(long)]
-    seeds: PathBuf,
+    #[arg(long, required_unless_present = "resume")]
+    seeds: Option<PathBuf>,
     /// URL or email address where site owners can reach you; it goes in the User-Agent
-    #[arg(long)]
-    contact: String,
+    #[arg(long, required_unless_present = "resume")]
+    contact: Option<String>,
+    /// Carry on a crawl that was stopped or crashed, with the settings it had
+    #[arg(long, value_name = "DIR", conflicts_with_all = [
+        "seeds", "contact", "out", "budget", "concurrency", "per_host_cap", "min_delay_ms",
+        "max_rate", "workers", "save_every_ms",
+    ])]
+    resume: Option<PathBuf>,
     /// Output directory, which must not hold an earlier crawl [default: ~/mccrawl-data/run-<unix time>]
     #[arg(long)]
     out: Option<PathBuf>,
@@ -82,6 +89,9 @@ struct CrawlArgs {
     /// Processes to split the sites between; they share the budget, the slots and the rate
     #[arg(long, default_value_t = 1, value_parser = value_parser!(u32).range(1..=256))]
     workers: u32,
+    /// Time between two saves, in ms (at most a day); a crash loses what came after the last one
+    #[arg(long, default_value_t = 60_000, value_parser = value_parser!(u64).range(1..=86_400_000))]
+    save_every_ms: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -197,50 +207,44 @@ async fn main() -> ExitCode {
 
 async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
     let k = Paint::detect(theme, std::io::stderr().is_terminal());
-    let name = a.seeds.display();
-    let text = std::fs::read_to_string(&a.seeds)
-        .map_err(|e| format!("can't read the seeds file {name}: {e}"))?;
-    let (seeds, warnings) = crawler::parse_seeds(&text);
-    for w in &warnings {
-        ui::emit(&format!("{}\n", ui::warning(&k, &format!("{name}: {w}"))));
-    }
-    if seeds.is_empty() {
-        return Err(format!("no usable seed URLs in {name}").into());
-    }
-    let user_agent = crawler::user_agent(&a.contact).map_err(|e| format!("--contact: {e}"))?;
-    let out = match a.out {
-        Some(out) => out,
-        None => default_out("run")?,
+    let (cfg, workers) = match &a.resume {
+        Some(dir) => checkpoint::resume(dir)?,
+        None => (new_crawl(&a, &k)?, a.workers as usize),
     };
-    let noun = if seeds.len() == 1 { " seed" } else { " seeds" };
-    let facts = k.value(&ui::count(seeds.len() as u64))
-        + &k.label(noun)
-        + &k.label(" · budget ")
-        + &k.value(&ui::count(a.budget))
+    let out = cfg.out_dir.clone();
+    let facts = if cfg.resume {
+        k.label("carrying on · budget ")
+    } else {
+        let noun = if cfg.seeds.len() == 1 {
+            " seed"
+        } else {
+            " seeds"
+        };
+        k.value(&ui::count(cfg.seeds.len() as u64)) + &k.label(noun) + &k.label(" · budget ")
+    };
+    let facts = facts
+        + &k.value(&ui::count(cfg.budget))
         + &k.label(" · ")
-        + &k.value(&ui::count(a.concurrency.into()))
+        + &k.value(&ui::count(cfg.concurrency as u64))
         + &k.label(" slots")
-        + &workers_fact(&k, a.workers);
+        + &workers_fact(&k, workers);
     banner(
         &k,
         "crawl",
         &facts,
         &(k.label("out ") + &k.value(&tilde(&out))),
     );
-    let cfg = CrawlConfig {
-        budget: a.budget,
-        concurrency: a.concurrency as usize,
-        per_host_cap: a.per_host_cap,
-        min_delay: Duration::from_millis(a.min_delay_ms),
-        max_rate: a.max_rate,
-        user_agent,
-        ..CrawlConfig::new(seeds, out.clone())
-    };
-    let report = run_live(cfg, a.workers, &stop, &k, "crawling")
+    let resuming = cfg.resume;
+    let report = run_live(cfg, workers, &stop, &k, "crawling")
         .await
-        .map_err(|e| explain(e, &out))?;
+        .map_err(|e| match explain(e, &out) {
+            e if !resuming && checkpoint::load(&out).is_ok() => {
+                let out = tilde(&out);
+                format!("{e}\n  carry on with: mccrawl crawl --resume {out}").into()
+            }
+            e => e,
+        })?;
     let k_out = Paint::detect(theme, std::io::stdout().is_terminal());
-    let workers = a.workers as usize;
     print(&ui::summary(
         &k_out,
         &report,
@@ -253,8 +257,42 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
 
 // -----------------------------------------------------------------------------
 
+/// The settings of a crawl that starts from a seeds file.
+fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
+    let (Some(path), Some(contact)) = (&a.seeds, &a.contact) else {
+        unreachable!("clap asks for both unless there is --resume");
+    };
+    let name = path.display();
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("can't read the seeds file {name}: {e}"))?;
+    let (seeds, warnings) = crawler::parse_seeds(&text);
+    for w in &warnings {
+        ui::emit(&format!("{}\n", ui::warning(k, &format!("{name}: {w}"))));
+    }
+    if seeds.is_empty() {
+        return Err(format!("no usable seed URLs in {name}").into());
+    }
+    let user_agent = crawler::user_agent(contact).map_err(|e| format!("--contact: {e}"))?;
+    let out = match &a.out {
+        Some(out) => out.clone(),
+        None => default_out("run")?,
+    };
+    Ok(CrawlConfig {
+        budget: a.budget,
+        concurrency: a.concurrency as usize,
+        per_host_cap: a.per_host_cap,
+        min_delay: Duration::from_millis(a.min_delay_ms),
+        max_rate: a.max_rate,
+        save_every: Duration::from_millis(a.save_every_ms),
+        user_agent,
+        ..CrawlConfig::new(seeds, out)
+    })
+}
+
+// -----------------------------------------------------------------------------
+
 /// " · 4 workers", or nothing for an ordinary crawl.
-fn workers_fact(k: &Paint, workers: u32) -> String {
+fn workers_fact(k: &Paint, workers: usize) -> String {
     if workers == 1 {
         return String::new();
     }
@@ -358,11 +396,11 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         };
         let title = format!(
             "bench{} · {} slots · {}/{total}",
-            workers_fact(&Paint::new(theme, false), w),
+            workers_fact(&Paint::new(theme, false), w as usize),
             ui::count(c.into()),
             i + 1,
         );
-        let r = run_live(cfg, w, &stop, &k, &title)
+        let r = run_live(cfg, w as usize, &stop, &k, &title)
             .await
             .map_err(|e| explain(e, &out))?;
         let run = BenchRun {
@@ -387,7 +425,7 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
             "  {} {}{}{}{}{}{}{}\n",
             k.good("✓"),
             k.value(&ui::count(c.into())),
-            k.label(" slots") + &workers_fact(&k, w) + &k.label(" · "),
+            k.label(" slots") + &workers_fact(&k, w as usize) + &k.label(" · "),
             k.value(&format!("{:.1}", run.pages_per_sec)),
             k.label(" pages/s"),
             share,
@@ -451,7 +489,7 @@ async fn bench(a: BenchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
 /// the live panel in a terminal, otherwise a plain line every few seconds.
 async fn run_live(
     mut cfg: CrawlConfig,
-    workers: u32,
+    workers: usize,
     stop: &watch::Receiver<bool>,
     k: &Paint,
     title: &str,
@@ -464,7 +502,7 @@ async fn run_live(
     let result = if workers == 1 {
         crawler::run(cfg, stop).await
     } else {
-        workers::run(cfg, workers as usize, &std::env::current_exe()?, stop).await
+        workers::run(cfg, workers, &std::env::current_exe()?, stop).await
     };
     let _ = view.await; // it ends once `run` has dropped the sender
     result

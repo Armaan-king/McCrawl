@@ -5,11 +5,12 @@
 //! URLs go directly from worker to worker (`shard`).
 
 use std::{
+    fs,
     future::Future,
     hash::{BuildHasher, Hasher, RandomState},
     io::{self, Write as _},
     net::{Ipv4Addr, SocketAddr},
-    path::Path,
+    path::{Path, PathBuf},
     pin::pin,
     process::Stdio,
     time::Instant,
@@ -26,6 +27,7 @@ use tokio::{
 };
 
 use crate::{
+    checkpoint::{self, Checkpoint},
     crawler::{self, BoxError, CrawlConfig, Order, PROGRESS_EVERY, Worker},
     frontier::FrontierStats,
     metrics::{Links, Progress, Report, Tally, Totals},
@@ -151,7 +153,10 @@ struct Member {
 /// `crawler::run` with `workers` processes, started from `exe` (this program). `cfg`'s budget,
 /// slots and rate are for all of them together. Worker `i` writes into `out_dir/worker-i`, and
 /// `out_dir/report.json` adds them all up. If a worker crashes or fails, the others are stopped
-/// gracefully and the error names it.
+/// gracefully and the error names it; they don't save again, so that all the saves are from the
+/// same moment, and the crawl can be resumed.
+// ponytail: a crash in the fraction of a second in which the workers save leaves one save newer
+// than the others, and the links sent in between are lost. Keeping two saves each would fix it.
 pub async fn run(
     cfg: CrawlConfig,
     workers: usize,
@@ -200,6 +205,8 @@ pub async fn run(
     let (mut crash, mut failure): (Option<String>, Option<String>) = (None, None);
     let mut tick = tokio::time::interval(PROGRESS_EVERY);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut saves = tokio::time::interval(cfg.save_every);
+    saves.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut shutdown = pin!(shutdown);
 
     while running > 0 {
@@ -209,6 +216,7 @@ pub async fn run(
                     addrs[i] = Some(addr);
                     if let Some(all) = addrs.iter().copied().collect::<Option<Vec<_>>>() {
                         begun = true;
+                        begin(&cfg, workers)?;
                         tell(&mut team, &ToWorker::Peers(all)).await;
                         if stopping {
                             tell(&mut team, &ToWorker::Order(Order::Stop)).await;
@@ -224,6 +232,9 @@ pub async fn run(
                             Verdict::Over => Some(Order::Finish),
                         };
                         ending = order == Some(Order::Finish);
+                        if ending && stopping {
+                            tell(&mut team, &ToWorker::Order(Order::Save)).await;
+                        }
                         if let Some(order) = order {
                             tell(&mut team, &ToWorker::Order(order)).await;
                         }
@@ -246,6 +257,9 @@ pub async fn run(
                 if begun {
                     tell(&mut team, &ToWorker::Order(Order::Stop)).await;
                 }
+            }
+            _ = saves.tick(), if begun && !ending => {
+                tell(&mut team, &ToWorker::Order(Order::Save)).await;
             }
             _ = tick.tick(), if begun => {
                 if !ending && let Some(round) = rounds.next(&links(&team)) {
@@ -283,7 +297,39 @@ pub async fn run(
     }
     let report = all.report();
     crawler::write_report(&cfg, workers, None, &report)?;
+    if !stopping {
+        checkpoint::remove(&cfg.out_dir)?;
+        for index in 0..workers {
+            checkpoint::remove(&worker_dir(&cfg, index))?;
+        }
+    }
     Ok(report)
+}
+
+// -----------------------------------------------------------------------------
+
+/// Makes the output directory resumable, or clears away the report of the run that was stopped.
+fn begin(cfg: &CrawlConfig, workers: usize) -> io::Result<()> {
+    if cfg.resume {
+        return checkpoint::gone(fs::remove_file(cfg.out_dir.join("report.json")));
+    }
+    fs::create_dir_all(&cfg.out_dir)?;
+    let config = CrawlConfig {
+        progress: None,
+        ..cfg.clone()
+    };
+    let save = Checkpoint {
+        config,
+        workers,
+        state: None,
+    };
+    checkpoint::write(&cfg.out_dir, &save)
+}
+
+// -----------------------------------------------------------------------------
+
+fn worker_dir(cfg: &CrawlConfig, index: usize) -> PathBuf {
+    cfg.out_dir.join(format!("worker-{index}"))
 }
 
 // -----------------------------------------------------------------------------
@@ -305,7 +351,7 @@ fn check(cfg: &CrawlConfig, workers: usize) -> Result<(), BoxError> {
     crawler::validate(&share(cfg, 0, workers))
         .map_err(|e| format!("split between {workers} workers: {e}"))?;
     for name in ["pages.jsonl", "report.json", "worker-0"] {
-        if cfg.out_dir.join(name).exists() {
+        if !cfg.resume && cfg.out_dir.join(name).exists() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
     }
@@ -322,7 +368,7 @@ fn share(cfg: &CrawlConfig, index: usize, workers: usize) -> CrawlConfig {
         total / n + u64::from((index as u64) < total % n)
     };
     CrawlConfig {
-        out_dir: cfg.out_dir.join(format!("worker-{index}")),
+        out_dir: worker_dir(cfg, index),
         budget: part(cfg.budget),
         concurrency: part(cfg.concurrency as u64) as usize,
         max_rate: cfg.max_rate.map(|r| r / workers as f64),

@@ -4,15 +4,19 @@
 //! - `ready`: max-heap of hosts allowed now, by their best URL's priority, i.e. *which* host is worth most.
 //!
 //! Each host is in at most one of {waiting, ready, in flight}, so at most one request per host is
-//! ever outstanding. The struct is pure: time is passed in as `now`, never read inside, which makes
-//! every timing rule unit-testable without sleeping.
+//! ever outstanding. Time is passed in as `now`, never read inside, which makes every timing rule
+//! unit-testable without sleeping. The URLs themselves are on disk (`journal`).
 
 use crate::dedup::SeenSet;
+use crate::journal::{Journal, Place};
 use crate::robots::{RobotsRules, robots_url};
 use crate::urlnorm::host_key;
 use serde::{Deserialize, Serialize};
-use std::cmp::{Ordering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::fs::File;
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -131,43 +135,37 @@ pub struct FrontierStats {
 
 // -----------------------------------------------------------------------------
 
-/// A queued URL, ordered by (priority, then FIFO among equals).
+/// A queued URL: where the URL file has it. Ordered best first: the highest priority, then the
+/// oldest. Its 16 bytes are nearly all a waiting URL costs.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Queued {
     priority: i32,
-    seq: u64,
-    entry: UrlEntry,
+    at: Reverse<u64>,
+    len: u32,
 }
 
 // -----------------------------------------------------------------------------
 
-impl Ord for Queued {
-    fn cmp(&self, other: &Self) -> Ordering {
-        // Max-heap: higher priority first; for equal priority the lower seq (older) wins.
-        self.priority
-            .cmp(&other.priority)
-            .then(other.seq.cmp(&self.seq))
+impl Queued {
+    fn new(entry: &UrlEntry, place: Place) -> Self {
+        Self {
+            priority: entry.priority,
+            at: Reverse(place.at),
+            len: place.len,
+        }
+    }
+
+    // -------------------------------------------------------------------------
+
+    fn place(&self) -> Place {
+        Place {
+            at: self.at.0,
+            len: self.len,
+        }
     }
 }
 
 // -----------------------------------------------------------------------------
-
-impl PartialOrd for Queued {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-// -----------------------------------------------------------------------------
-
-impl PartialEq for Queued {
-    fn eq(&self, other: &Self) -> bool {
-        self.cmp(other).is_eq()
-    }
-}
-
-// -----------------------------------------------------------------------------
-
-impl Eq for Queued {}
 
 struct Host {
     name: String,
@@ -178,8 +176,12 @@ struct Host {
     robots: Option<(RobotsRules, Instant)>,
     robots_attempts: u32,
     next_allowed: Instant,
+    /// The wait after its last response, `Retry-After` aside.
+    delay: Duration,
     backoff: u32,
     in_flight: bool,
+    /// The page in flight, if it isn't robots.txt.
+    page: Option<Queued>,
     /// In the waiting or ready heap.
     scheduled: bool,
     failures: u32,
@@ -198,8 +200,10 @@ impl Host {
             robots: None,
             robots_attempts: 0,
             next_allowed: now,
+            delay: Duration::ZERO,
             backoff: 1,
             in_flight: false,
+            page: None,
             scheduled: false,
             failures: 0,
             fetched: 0,
@@ -210,12 +214,37 @@ impl Host {
     // -------------------------------------------------------------------------
 
     /// Mark dead and drop the queue; returns how many URLs were dropped.
-    fn kill(&mut self) -> u64 {
+    fn kill(&mut self, urls: &mut Journal) -> u64 {
         self.dead = true;
+        self.drop_queue(urls)
+    }
+
+    // -------------------------------------------------------------------------
+
+    fn drop_queue(&mut self, urls: &mut Journal) -> u64 {
         let dropped = self.queue.len() as u64;
-        self.queue.clear();
+        self.queue.drain().for_each(|q| urls.done(q.at.0));
         dropped
     }
+}
+
+// -----------------------------------------------------------------------------
+
+/// The host of `url`, added if it's new. `None` if `url` has no host.
+fn host_id(
+    hosts: &mut Vec<Host>,
+    ids: &mut HashMap<String, HostId>,
+    url: &Url,
+    now: Instant,
+) -> Option<HostId> {
+    let name = host_key(url)?;
+    if let Some(&id) = ids.get(name) {
+        return Some(id);
+    }
+    let id = hosts.len() as HostId;
+    hosts.push(Host::new(name.to_owned(), robots_url(url), now));
+    ids.insert(name.to_owned(), id);
+    Some(id)
 }
 
 // -----------------------------------------------------------------------------
@@ -239,8 +268,43 @@ fn host_delay(cfg: &FrontierConfig, h: &Host, elapsed: Duration) -> Duration {
 
 // -----------------------------------------------------------------------------
 
+/// What `Frontier::restore` needs besides the URL file. `now` becomes a wait: an `Instant` means
+/// nothing to another process.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct FrontierState {
+    /// How much of the URL file belongs to this state.
+    urls_len: u64,
+    stats: FrontierStats,
+    hosts: Vec<HostState>,
+}
+
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+struct HostState {
+    name: String,
+    /// Until it may be contacted, in ms.
+    wait_ms: u64,
+    delay_ms: u64,
+    backoff: u32,
+    robots_attempts: u32,
+    failures: u32,
+    fetched: u32,
+    dead: bool,
+}
+
+// -----------------------------------------------------------------------------
+
+/// Rounded up, so a saved wait never gets shorter.
+fn to_ms(d: Duration) -> u64 {
+    d.as_nanos().div_ceil(1_000_000) as u64
+}
+
+// -----------------------------------------------------------------------------
+
 pub struct Frontier {
     cfg: FrontierConfig,
+    urls: Journal,
     hosts: Vec<Host>,
     ids: HashMap<String, HostId>,
     waiting: BinaryHeap<Reverse<(Instant, HostId)>>,
@@ -259,9 +323,10 @@ pub struct Frontier {
 // ponytail: one scheduler task owns this, so one core is the ceiling; past it, `--workers` splits
 // the sites between processes by hash(host).
 impl Frontier {
-    pub fn new(cfg: FrontierConfig) -> Self {
+    pub fn new(cfg: FrontierConfig, urls: Journal) -> Self {
         Self {
             cfg,
+            urls,
             hosts: Vec::new(),
             ids: HashMap::new(),
             waiting: BinaryHeap::new(),
@@ -271,6 +336,91 @@ impl Frontier {
             in_flight: 0,
             stats: FrontierStats::default(),
         }
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// Everything as of `now`, with the pages in flight back in their queues. The second part is
+    /// the URL file, to be synced to disk before the state is.
+    pub fn save(&mut self, now: Instant) -> io::Result<(FrontierState, File)> {
+        let (urls_len, file) = self.urls.save()?;
+        let hosts = self.hosts.iter().map(|h| HostState {
+            name: h.name.clone(),
+            wait_ms: to_ms(h.next_allowed.saturating_duration_since(now)),
+            delay_ms: to_ms(h.delay),
+            backoff: h.backoff,
+            robots_attempts: h.robots_attempts,
+            failures: h.failures,
+            fetched: h.fetched - u32::from(h.page.is_some()),
+            dead: h.dead,
+        });
+        let state = FrontierState {
+            urls_len,
+            stats: self.stats.clone(),
+            hosts: hosts.collect(),
+        };
+        Ok((state, file))
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// The frontier `saved` that long ago (`away`), from its URL file, which is cut back to it.
+    /// Every host waits for what is left of its wait, and at least its usual delay: it may have
+    /// been contacted after the save, right before the crawl died. robots.txt is fetched again.
+    pub fn restore(
+        cfg: FrontierConfig,
+        urls: &Path,
+        saved: &FrontierState,
+        away: Duration,
+        now: Instant,
+    ) -> io::Result<Self> {
+        let mut hosts: Vec<Host> = Vec::new();
+        let mut ids = HashMap::new();
+        let mut seen = SeenSet::default();
+        let mut done = HashSet::new();
+        let queued = |place: Place, entry: UrlEntry| {
+            seen.insert(&entry.url);
+            let id = host_id(&mut hosts, &mut ids, &entry.url, now);
+            if let Some(id) = id {
+                hosts[id as usize].queue.push(Queued::new(&entry, place));
+            }
+        };
+        let urls = Journal::resume(urls, saved.urls_len, queued, |at| {
+            done.insert(at);
+        })?;
+        let mut f = Self {
+            hosts,
+            ids,
+            seen,
+            stats: saved.stats.clone(),
+            ..Self::new(cfg, urls)
+        };
+        for s in &saved.hosts {
+            let Some(&id) = f.ids.get(&s.name) else {
+                let what = format!("the URL file has nothing from {}", s.name);
+                return Err(io::Error::new(io::ErrorKind::InvalidData, what));
+            };
+            let h = &mut f.hosts[id as usize];
+            h.delay = Duration::from_millis(s.delay_ms);
+            let wait = Duration::from_millis(s.wait_ms).saturating_sub(away);
+            let wait = wait.max(h.delay).max(f.cfg.min_delay).min(MAX_RETRY_AFTER);
+            h.next_allowed = now + wait;
+            h.backoff = s.backoff;
+            h.robots_attempts = s.robots_attempts;
+            h.failures = s.failures;
+            h.fetched = s.fetched;
+            h.dead = s.dead;
+            h.queue.retain(|q| !done.contains(&q.at.0));
+            f.schedule(id);
+        }
+        Ok(f)
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// An error from the URL file, after which nothing more can be queued or fetched.
+    pub fn check(&self) -> io::Result<()> {
+        self.urls.check()
     }
 
     // -------------------------------------------------------------------------
@@ -338,6 +488,9 @@ impl Frontier {
         self.in_flight -= 1;
         let h = &mut self.hosts[host as usize];
         h.in_flight = false;
+        if let Some(page) = h.page.take() {
+            self.urls.done(page.at.0);
+        }
         let (elapsed, retry_after) = match outcome {
             Outcome::Ok { elapsed } => {
                 h.failures = 0;
@@ -361,33 +514,30 @@ impl Frontier {
             }
         };
         if h.failures >= self.cfg.max_host_failures {
-            self.stats.dropped_dead += h.kill();
+            self.stats.dropped_dead += h.kill(&mut self.urls);
             return;
         }
         let retry_after = retry_after.unwrap_or_default().min(MAX_RETRY_AFTER);
-        h.next_allowed = now + host_delay(&self.cfg, h, elapsed).max(retry_after);
+        h.delay = host_delay(&self.cfg, h, elapsed);
+        h.next_allowed = now + h.delay.max(retry_after);
         self.schedule(host);
     }
 
     // -------------------------------------------------------------------------
 
     /// Gives back a job the crawler abandoned because its own network was down: no failure,
-    /// backoff or robots attempt is counted, and a page goes back in the queue without counting
-    /// toward the per-host cap. `entry` is the page job's URL, or `None` for robots.txt. The
-    /// host's usual delay still applies before it is contacted again.
-    pub fn release(&mut self, host: HostId, entry: Option<UrlEntry>, now: Instant) {
+    /// backoff or robots attempt is counted, and a page goes back to its place in the queue
+    /// without counting toward the per-host cap. The host's usual delay still applies before it
+    /// is contacted again.
+    pub fn release(&mut self, host: HostId, now: Instant) {
         self.in_flight -= 1;
         let h = &mut self.hosts[host as usize];
         h.in_flight = false;
-        h.next_allowed = now + host_delay(&self.cfg, h, Duration::ZERO);
-        if let Some(entry) = entry {
+        h.delay = host_delay(&self.cfg, h, Duration::ZERO);
+        h.next_allowed = now + h.delay;
+        if let Some(page) = h.page.take() {
             h.fetched -= 1;
-            self.seq += 1;
-            h.queue.push(Queued {
-                priority: entry.priority,
-                seq: self.seq,
-                entry,
-            });
+            h.queue.push(page);
         }
         self.schedule(host);
     }
@@ -409,7 +559,7 @@ impl Frontier {
             h.robots = None;
             h.robots_attempts += 1;
             if h.robots_attempts >= self.cfg.max_robots_attempts {
-                self.stats.dropped_dead += h.kill();
+                self.stats.dropped_dead += h.kill(&mut self.urls);
                 return;
             }
             h.next_allowed = now + self.cfg.robots_retry * 2u32.pow(h.robots_attempts - 1);
@@ -417,7 +567,8 @@ impl Frontier {
             h.robots_attempts = 0;
             let crawl_delay = rules.crawl_delay().unwrap_or_default();
             h.robots = Some((rules, now));
-            h.next_allowed = now + base_delay(&self.cfg, crawl_delay, elapsed);
+            h.delay = base_delay(&self.cfg, crawl_delay, elapsed);
+            h.next_allowed = now + h.delay;
         }
         self.schedule(host);
     }
@@ -443,30 +594,17 @@ impl Frontier {
     // -------------------------------------------------------------------------
 
     fn enqueue(&mut self, entry: UrlEntry, now: Instant) {
-        let Some(name) = host_key(&entry.url) else {
+        let Some(id) = host_id(&mut self.hosts, &mut self.ids, &entry.url, now) else {
             return;
         };
-        let id = match self.ids.get(name) {
-            Some(&id) => id,
-            None => {
-                let id = self.hosts.len() as HostId;
-                let host = Host::new(name.to_owned(), robots_url(&entry.url), now);
-                self.hosts.push(host);
-                self.ids.insert(name.to_owned(), id);
-                id
-            }
-        };
         let h = &mut self.hosts[id as usize];
+        let place = self.urls.queued(&entry);
         if h.dead {
+            self.urls.done(place.at);
             self.stats.dropped_dead += 1;
             return;
         }
-        self.seq += 1;
-        h.queue.push(Queued {
-            priority: entry.priority,
-            seq: self.seq,
-            entry,
-        });
+        h.queue.push(Queued::new(&entry, place));
         self.schedule(id);
     }
 
@@ -488,22 +626,21 @@ impl Frontier {
                 return Some(Job::Robots { host: id, url });
             }
         };
+        if h.fetched >= self.cfg.per_host_cap {
+            self.stats.dropped_cap += h.drop_queue(&mut self.urls);
+            return None;
+        }
         while let Some(q) = h.queue.pop() {
-            if h.fetched >= self.cfg.per_host_cap {
-                self.stats.dropped_cap += 1 + h.queue.len() as u64;
-                h.queue.clear();
-                return None;
-            }
-            if !rules.allowed(&q.entry.url) {
+            let entry = self.urls.read(q.place())?; // an error ends the crawl: see `check`
+            if !rules.allowed(&entry.url) {
+                self.urls.done(q.at.0);
                 self.stats.dropped_disallowed += 1;
                 continue;
             }
             h.in_flight = true;
             h.fetched += 1;
-            return Some(Job::Page {
-                host: id,
-                entry: q.entry,
-            });
+            h.page = Some(q);
+            return Some(Job::Page { host: id, entry });
         }
         None
     }

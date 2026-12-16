@@ -7,7 +7,8 @@ use std::{
 };
 
 use mccrawl::store::{
-    LinkOut, PageRecord, Store, StoreMsg, WarcPayload, WarcWriter, iso8601, spawn, warc_record,
+    LinkOut, PageRecord, Store, StoreMsg, ToStore, WarcPayload, WarcWriter, iso8601, spawn,
+    warc_record,
 };
 use serde_json::Value;
 use url::Url;
@@ -929,7 +930,169 @@ fn the_store_archives_pages_that_have_a_payload() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// ---- saved and resumed ----
+
+/// Page `i` of the resume tests, archived. Pages 10 apart have the same body, and the same text
+/// too, or nearly (1 and 11), or none at all (0 and 10).
+fn page(i: u64) -> StoreMsg {
+    let record = PageRecord {
+        fetched_at: 1_763_424_000_000 + i * 1000,
+        text: format!("text {i}\n\u{2028}\"quoted\""),
+        ..msg(&format!("http://x.com/{i}"), None, None).record
+    };
+    let fingerprint = (0x1111_1111 * (i % 10)) ^ if i == 11 { 0b11 } else { 0 };
+    let body = format!("body {}", i % 10).repeat(50);
+    StoreMsg::archived(
+        record,
+        Some(fingerprint),
+        Some(i % 10),
+        &payload(body.as_bytes(), false),
+    )
+}
+
+/// Every file in a directory, with its content.
+fn contents(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap());
+    let mut all: Vec<_> = files
+        .map(|f| {
+            let name = f.file_name().into_string().unwrap();
+            (name, std::fs::read(f.path()).unwrap())
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+/// The URL of every archived page, in order.
+fn archived(dir: &Path) -> Vec<String> {
+    let files = warc_files(dir);
+    let records = files.iter().flat_map(|f| read_warc(&dir.join(f)));
+    records
+        .filter_map(|r| r.get("WARC-Target-URI").map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn a_resumed_store_cuts_off_what_came_after_the_mark_and_goes_on() {
+    // Without a stop, for comparison.
+    let whole = tmp("whole");
+    let mut st = Store::open(&whole, 1 << 30).unwrap();
+    (0..20).for_each(|i| st.write(page(i)).unwrap());
+    let want = st.finish().unwrap();
+    assert_eq!((want.exact_dups, want.near_dups), (10, 9));
+
+    // The mark after 12 pages; then more pages, some in a new WARC file if they rotate early.
+    for (rotate_at, rotated) in [(1 << 30, 1), (500, 12)] {
+        let dir = tmp(&format!("resume-{rotated}"));
+        let mut st = Store::open(&dir, rotate_at).unwrap();
+        (0..12).for_each(|i| st.write(page(i)).unwrap());
+        let mark = st.mark().unwrap();
+        assert_eq!(warc_files(&dir).len(), rotated.min(12));
+        let at_mark = contents(&dir);
+        (50..80).for_each(|i| st.write(page(i)).unwrap());
+        drop(st); // writes out its buffers
+        assert_ne!(contents(&dir), at_mark);
+        // It travels as JSON.
+        let mark = serde_json::from_str(&serde_json::to_string(&mark).unwrap()).unwrap();
+        // Twice: a resumed crawl can crash before it has saved anything.
+        for i in 0..2 {
+            let mut st = Store::resume(&dir, rotate_at, &mark).unwrap();
+            assert_eq!(contents(&dir), at_mark, "resume {i}");
+            st.write(page(60)).unwrap();
+        }
+        let mut st = Store::resume(&dir, rotate_at, &mark).unwrap();
+        (12..20).for_each(|i| st.write(page(i)).unwrap());
+        let sum = st.finish().unwrap();
+        // The same rows as without a stop, duplicates marked across it included.
+        assert_eq!(rows(&dir), rows(&whole));
+        assert_eq!(archived(&dir), archived(&whole));
+        assert_eq!(
+            (sum.records, sum.warc_records, sum.exact_dups, sum.near_dups),
+            (20, 20, want.exact_dups, want.near_dups)
+        );
+        // A file per page, if they rotate early: the one it goes on with was full already.
+        let files = if rotated == 1 { 1 } else { 20 };
+        assert_eq!(
+            (sum.warc_files, warc_files(&dir).len()),
+            (files, files as usize)
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+    std::fs::remove_dir_all(&whole).ok();
+}
+
+#[test]
+fn a_store_without_its_files_isnt_resumed() {
+    let dir = tmp("unfit");
+    let mut st = Store::open(&dir, 1 << 30).unwrap();
+    (0..3).for_each(|i| st.write(page(i)).unwrap());
+    let mark = st.mark().unwrap();
+    drop(st);
+    for name in ["pages.jsonl", "crawl-00000.warc.gz"] {
+        let good = std::fs::read(dir.join(name)).unwrap();
+        std::fs::write(dir.join(name), &good[..good.len() - 1]).unwrap();
+        let e = Store::resume(&dir, 1 << 30, &mark).err().unwrap();
+        assert!(
+            e.to_string().contains(name) && e.to_string().contains("shorter"),
+            "{e}"
+        );
+        std::fs::remove_file(dir.join(name)).unwrap();
+        let e = Store::resume(&dir, 1 << 30, &mark).err().unwrap();
+        assert!(e.to_string().contains(name), "{e}");
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(!dir.join(name).exists(), "{name} was made anew");
+        std::fs::write(dir.join(name), &good).unwrap();
+    }
+    Store::resume(&dir, 1 << 30, &mark).unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---- the store thread ----
+
+#[test]
+fn a_save_marks_exactly_the_rows_sent_before_it() {
+    let dir = tmp("save");
+    let (tx, rx) = tokio::sync::mpsc::channel(100);
+    let mut st = Some(Store::open(&dir, 1 << 30).unwrap());
+    let (marks_tx, marks) = std::sync::mpsc::channel();
+    for i in 0..30 {
+        tx.blocking_send(ToStore::Page(page(i))).unwrap();
+        if i % 10 == 4 {
+            let (marks_tx, dir) = (marks_tx.clone(), dir.clone());
+            let then = move |mark| {
+                // Everything up to here is in the files already.
+                marks_tx
+                    .send((mark, rows(&dir).len(), archived(&dir).len()))
+                    .unwrap();
+                Ok(())
+            };
+            tx.blocking_send(ToStore::Save(Box::new(then))).unwrap();
+        }
+    }
+    let handle = spawn(st.take().unwrap(), rx);
+    let saves: Vec<_> = marks.iter().take(3).collect();
+    let on_disk: Vec<_> = saves.iter().map(|(_, r, a)| (*r, *a)).collect();
+    assert_eq!(on_disk, [(5, 5), (15, 15), (25, 25)]);
+    drop(tx);
+    handle.join().unwrap().unwrap();
+    // The middle one, after the crawl went on for a while.
+    drop(Store::resume(&dir, 1 << 30, &saves[1].0).unwrap());
+    let urls: Vec<_> = rows(&dir).iter().map(|r| r["url"].clone()).collect();
+    let want: Vec<_> = (0..15)
+        .map(|i| Value::from(format!("http://x.com/{i}")))
+        .collect();
+    assert_eq!(urls, want);
+    assert_eq!(archived(&dir).len(), 15);
+
+    // A save that fails ends the thread with its error, like a failed write.
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let handle = spawn(Store::resume(&dir, 1 << 30, &saves[1].0).unwrap(), rx);
+    let fail = |_| Err(std::io::Error::other("no room"));
+    tx.blocking_send(ToStore::Save(Box::new(fail))).unwrap();
+    assert_eq!(handle.join().unwrap().unwrap_err().to_string(), "no room");
+    assert!(tx.is_closed());
+    std::fs::remove_dir_all(&dir).ok();
+}
 
 #[test]
 fn the_store_thread_keeps_each_producers_order_and_returns_the_summary() {
@@ -941,8 +1104,12 @@ fn the_store_thread_keeps_each_producers_order_and_returns_the_summary() {
             let tx = tx.clone();
             thread::spawn(move || {
                 for i in 0..250 {
-                    tx.blocking_send(msg(&format!("http://h{p}.com/{i}"), None, None))
-                        .unwrap();
+                    tx.blocking_send(ToStore::Page(msg(
+                        &format!("http://h{p}.com/{i}"),
+                        None,
+                        None,
+                    )))
+                    .unwrap();
                 }
             })
         })
@@ -975,12 +1142,12 @@ fn the_store_thread_flushes_while_the_channel_is_idle() {
     let (tx, rx) = tokio::sync::mpsc::channel(8);
     let handle = spawn(Store::open(&dir, 1 << 30).unwrap(), rx);
     let m = msg("http://x.com/1", None, None);
-    tx.blocking_send(StoreMsg::archived(
+    tx.blocking_send(ToStore::Page(StoreMsg::archived(
         m.record,
         None,
         None,
         &payload(b"hi", false),
-    ))
+    )))
     .unwrap();
     // Both files buffer 64 KB, so only the idle flush can put this one small page on disk.
     let warc = dir.join("crawl-00000.warc.gz");

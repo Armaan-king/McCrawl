@@ -1,9 +1,12 @@
 use mccrawl::frontier::{
     Frontier, FrontierConfig, FrontierStats, HostId, Job, Next, Outcome, UrlEntry,
 };
+use mccrawl::journal::Journal;
 use mccrawl::robots::RobotsRules;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -27,6 +30,38 @@ fn cfg() -> FrontierConfig {
         robots_retry: s(60),
         max_robots_attempts: 3,
     }
+}
+
+/// The path of a new URL file.
+fn url_file() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, SeqCst);
+    let path = std::env::temp_dir().join(format!("mccrawl-frontier-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    path
+}
+
+/// A frontier on a URL file of its own, which is gone once the frontier is.
+fn frontier(cfg: FrontierConfig) -> Frontier {
+    let path = url_file();
+    let urls = Journal::create(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    Frontier::new(cfg, urls)
+}
+
+/// The frontier's state as a save holds it.
+fn save(f: &mut Frontier, now: Instant) -> String {
+    serde_json::to_string(&f.save(now).unwrap().0).unwrap()
+}
+
+fn restore(
+    cfg: FrontierConfig,
+    urls: &Path,
+    saved: &str,
+    away: Duration,
+    now: Instant,
+) -> Frontier {
+    Frontier::restore(cfg, urls, &serde_json::from_str(saved).unwrap(), away, now).unwrap()
 }
 
 fn e(u: &str, depth: u16) -> UrlEntry {
@@ -70,7 +105,7 @@ fn fetch_once(f: &mut Frontier, h: HostId, t: &mut Instant, outcome: Outcome) {
 #[test]
 fn robots_first_then_page_after_delay() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     assert!(f.push(e("https://a.com/1", 0), t0));
     let Job::Robots { host, url } = job(&mut f, t0) else {
         panic!()
@@ -85,7 +120,7 @@ fn robots_first_then_page_after_delay() {
 #[test]
 fn one_in_flight_per_host_and_delay_between_requests() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     f.push(e("https://a.com/2", 0), t0);
     let h = allow(&mut f, t0);
@@ -100,7 +135,7 @@ fn one_in_flight_per_host_and_delay_between_requests() {
 #[test]
 fn ready_hosts_are_served_best_priority_first() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/deep", 3), t0);
     f.push(e("https://b.com/root", 0), t0);
     allow(&mut f, t0); // b.com (better priority) gets its robots fetched first
@@ -112,7 +147,7 @@ fn ready_hosts_are_served_best_priority_first() {
 #[test]
 fn dedups_but_requeue_bypasses() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     assert!(f.push(e("https://a.com/1", 0), t0));
     assert!(!f.push(e("https://a.com/1", 0), t0));
     f.requeue(e("https://a.com/1", 0), t0);
@@ -122,7 +157,7 @@ fn dedups_but_requeue_bypasses() {
 #[test]
 fn adaptive_delay_follows_response_time() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(FrontierConfig {
+    let mut f = frontier(FrontierConfig {
         delay_factor: 5.0,
         ..cfg()
     });
@@ -138,7 +173,7 @@ fn adaptive_delay_follows_response_time() {
 #[test]
 fn rate_limit_backoff_doubles_halves_and_honors_retry_after() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     for i in 0..5 {
         f.push(e(&format!("https://a.com/{i}"), 0), t0);
     }
@@ -164,7 +199,7 @@ fn rate_limit_backoff_doubles_halves_and_honors_retry_after() {
 #[test]
 fn site_crawl_delay_is_never_cut_by_backoff_cap() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg()); // max_backoff = 600 s
+    let mut f = frontier(cfg()); // max_backoff = 600 s
     f.push(e("https://a.com/1", 0), t0);
     f.push(e("https://a.com/2", 0), t0);
     let Job::Robots { host, .. } = job(&mut f, t0) else {
@@ -181,7 +216,7 @@ fn site_crawl_delay_is_never_cut_by_backoff_cap() {
 
 #[test]
 fn empty_frontier_is_done() {
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     assert!(f.is_done());
     assert!(matches!(f.next(Instant::now()), Next::Done));
     f.push(e("https://a.com/1", 0), Instant::now());
@@ -193,7 +228,7 @@ fn empty_frontier_is_done() {
 #[test]
 fn crawl_delay_from_robots() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     let Job::Robots { host, .. } = job(&mut f, t0) else {
         panic!()
@@ -211,7 +246,7 @@ fn crawl_delay_from_robots() {
 #[test]
 fn disallowed_urls_are_dropped() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/private/x", 0), t0);
     f.push(e("https://a.com/ok", 1), t0);
     let Job::Robots { host, .. } = job(&mut f, t0) else {
@@ -231,7 +266,7 @@ fn disallowed_urls_are_dropped() {
 #[test]
 fn per_host_cap_drops_the_rest() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(FrontierConfig {
+    let mut f = frontier(FrontierConfig {
         per_host_cap: 2,
         ..cfg()
     });
@@ -250,7 +285,7 @@ fn per_host_cap_drops_the_rest() {
 #[test]
 fn host_dies_after_consecutive_failures() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     for i in 0..10 {
         f.push(e(&format!("https://a.com/{i}"), 0), t0);
     }
@@ -267,7 +302,7 @@ fn host_dies_after_consecutive_failures() {
 #[test]
 fn robots_unreachable_retries_with_backoff_then_gives_up() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     let mut t = t0;
     for wait in [60, 120] {
@@ -292,7 +327,7 @@ fn a_released_job_costs_its_host_nothing() {
     // The 4th real failure leaves the host alive and the 5th kills it; the cap never noticed
     // the 10.
     let t0 = Instant::now();
-    let mut f = Frontier::new(FrontierConfig {
+    let mut f = frontier(FrontierConfig {
         per_host_cap: 5,
         ..cfg()
     });
@@ -313,7 +348,7 @@ fn a_released_job_costs_its_host_nothing() {
             panic!()
         };
         assert_eq!(entry.url.as_str(), "https://a.com/0");
-        f.release(host, Some(entry), t);
+        f.release(host, t);
         // The host's usual delay still applies.
         assert!(matches!(f.next(t), Next::WaitUntil(x) if x == t + s(1)));
     }
@@ -329,14 +364,14 @@ fn a_released_job_costs_its_host_nothing() {
     assert_eq!((f.stats().dead_hosts, f.stats().dropped_cap), (1, 0));
 
     // robots.txt: given back more often than the 3 attempts allowed, and still asked for.
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://b.com/1", 0), t0);
     let mut t = t0;
     for _ in 0..5 {
         let Job::Robots { host, .. } = job(&mut f, t) else {
             panic!("expected robots")
         };
-        f.release(host, None, t);
+        f.release(host, t);
         assert!(matches!(f.next(t), Next::WaitUntil(x) if x == t + s(1)));
         t += s(1);
     }
@@ -350,7 +385,7 @@ fn a_released_job_costs_its_host_nothing() {
 #[test]
 fn url_pushed_while_host_is_downloading_waits_its_turn() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     let h = allow(&mut f, t0);
     let t1 = t0 + s(1);
@@ -365,7 +400,7 @@ fn url_pushed_while_host_is_downloading_waits_its_turn() {
 #[test]
 fn within_a_host_best_priority_first_then_oldest_first() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/deep", 2), t0);
     f.push(e("https://a.com/a", 0), t0);
     f.push(e("https://a.com/b", 0), t0);
@@ -381,7 +416,7 @@ fn within_a_host_best_priority_first_then_oldest_first() {
 #[test]
 fn one_slow_host_does_not_hold_up_others() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     for u in [
         "https://a.com/1",
         "https://a.com/2",
@@ -413,7 +448,7 @@ fn one_slow_host_does_not_hold_up_others() {
 #[test]
 fn requeued_retry_is_fetched_again() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     let h = allow(&mut f, t0);
     let Job::Page { entry, .. } = job(&mut f, t0 + s(1)) else {
@@ -434,7 +469,7 @@ fn requeued_retry_is_fetched_again() {
 #[test]
 fn server_errors_count_toward_death_but_a_success_resets_the_count() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     for i in 0..20 {
         f.push(e(&format!("https://a.com/{i}"), 0), t0);
     }
@@ -458,7 +493,7 @@ fn server_errors_count_toward_death_but_a_success_resets_the_count() {
 #[test]
 fn urls_for_a_dead_host_are_dropped() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     for i in 0..5 {
         f.push(e(&format!("https://a.com/{i}"), 0), t0);
     }
@@ -477,7 +512,7 @@ fn urls_for_a_dead_host_are_dropped() {
 #[test]
 fn robots_unreachable_then_recovers_keeps_queued_urls() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     let Job::Robots { host, .. } = job(&mut f, t0) else {
         panic!()
@@ -491,7 +526,7 @@ fn robots_unreachable_then_recovers_keeps_queued_urls() {
 #[test]
 fn robots_refetched_after_24h_and_new_rules_apply() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     f.push(e("https://a.com/2", 0), t0);
     let h = allow(&mut f, t0);
@@ -511,7 +546,7 @@ fn robots_refetched_after_24h_and_new_rules_apply() {
 #[test]
 fn retry_after_is_capped_at_24h_and_never_overflows() {
     let t0 = Instant::now();
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     f.push(e("https://a.com/1", 0), t0);
     f.push(e("https://a.com/2", 0), t0);
     let h = allow(&mut f, t0);
@@ -527,7 +562,7 @@ fn retry_after_is_capped_at_24h_and_never_overflows() {
 
 #[test]
 fn urls_without_a_host_are_rejected() {
-    let mut f = Frontier::new(cfg());
+    let mut f = frontier(cfg());
     let mail = UrlEntry::seed(Url::parse("mailto:a@b.c").unwrap());
     assert!(!f.push(mail, Instant::now()));
     assert!(f.is_done());
@@ -552,10 +587,254 @@ fn child_entries_go_one_level_deeper() {
     assert_eq!(c.depth, u16::MAX); // saturates instead of overflowing
 }
 
+// ---------- saved and restored ----------
+
+/// Takes every page there is, one host after the other, and returns them in order.
+fn drain(f: &mut Frontier, mut t: Instant) -> Vec<String> {
+    let mut pages = Vec::new();
+    loop {
+        match f.next(t) {
+            Next::Job(Job::Robots { host, .. }) => {
+                f.complete_robots(host, RobotsRules::AllowAll, ms(0), t)
+            }
+            Next::Job(Job::Page { host, entry }) => {
+                f.complete_page(host, Outcome::Ok { elapsed: ms(0) }, t);
+                pages.push(format!("{} {} {:?}", entry.url, entry.depth, entry.parent));
+            }
+            Next::WaitUntil(u) => t = u,
+            Next::Idle | Next::Done => return pages,
+        }
+    }
+}
+
+#[test]
+fn a_restored_frontier_goes_on_exactly_where_it_was() {
+    let t0 = Instant::now();
+    let path = url_file();
+    let cfg = FrontierConfig {
+        per_host_cap: 40,
+        ..cfg()
+    };
+    let mut f = Frontier::new(cfg.clone(), Journal::create(&path).unwrap());
+    let parent: Arc<str> = Arc::from("https://p.com/");
+    for i in 0..60u16 {
+        let child = UrlEntry {
+            parent: Some(parent.clone()),
+            ..e(&format!("https://h{}.com/{i}", i % 2), i * 7 % 5)
+        };
+        assert!(f.push(child, t0));
+    }
+    f.push(e("https://dead.com/1", 0), t0);
+    // Both hosts get robots.txt and two pages; one more page each is in flight at the save.
+    let mut t = t0;
+    let mut busy = Vec::new();
+    while busy.len() < 2 {
+        match f.next(t) {
+            Next::Job(Job::Robots { host, url }) => {
+                let dead = url.host_str() == Some("dead.com");
+                let rules = if dead {
+                    RobotsRules::Unreachable
+                } else {
+                    RobotsRules::AllowAll
+                };
+                f.complete_robots(host, rules, ms(0), t);
+            }
+            Next::Job(Job::Page { host, .. }) if t < t0 + s(3) => {
+                f.complete_page(host, Outcome::Ok { elapsed: ms(0) }, t)
+            }
+            Next::Job(Job::Page { entry, .. }) => busy.push(entry.url.to_string()),
+            Next::WaitUntil(u) => t = u,
+            Next::Idle | Next::Done => panic!("too early"),
+        }
+    }
+    let saved = save(&mut f, t);
+    // What happens after the save is forgotten.
+    let Next::WaitUntil(_) = f.next(t) else {
+        panic!()
+    };
+    f.push(e("https://h0.com/late", 0), t);
+    f.push(e("https://new.com/", 0), t);
+    drop(f);
+
+    let mut f = restore(cfg.clone(), &path, &saved, s(0), t);
+    let st = f.stats();
+    assert_eq!((st.hosts, st.dead_hosts, st.queued), (3, 0, 60 - 4 + 1));
+    // Known URLs are still known, the forgotten ones aren't.
+    assert!(!f.push(e("https://h0.com/0", 0), t));
+    assert!(f.push(e("https://new.com/", 0), t));
+    let got = drain(&mut f, t);
+    // The two in flight come first again, then each host's URLs: shallow first, then oldest.
+    let of = |host: &str, list: &[String]| -> Vec<String> {
+        let mine = list.iter().filter(|u| u.contains(host));
+        mine.cloned().collect()
+    };
+    for h in 0..2u16 {
+        let mut want: Vec<(u16, u16)> = (0..60)
+            .filter(|i| i % 2 == h)
+            .map(|i| (i * 7 % 5, i))
+            .collect();
+        want.sort();
+        let want: Vec<String> = want[2..]
+            .iter()
+            .map(|(d, i)| format!("https://h{h}.com/{i} {d} Some(\"https://p.com/\")"))
+            .collect();
+        let got = of(&format!("//h{h}.com"), &got);
+        assert_eq!(got, want);
+        assert!(
+            got[0].starts_with(
+                busy.iter()
+                    .find(|u| u.contains(&format!("//h{h}.")))
+                    .unwrap()
+            )
+        );
+    }
+    assert_eq!(f.stats().queued, 0);
+    drop(f);
+
+    // With a cap of 10, the 2 pages fetched before the save count and the ones in flight don't.
+    let cfg = FrontierConfig {
+        per_host_cap: 10,
+        ..cfg
+    };
+    let mut f = restore(cfg, &path, &saved, s(0), t);
+    let got = drain(&mut f, t);
+    assert_eq!((of("//h0.", &got).len(), of("//h1.", &got).len()), (8, 8));
+    assert_eq!(f.stats().dropped_cap, 2 * 20);
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_restored_host_waits_what_is_left_and_at_least_its_usual_delay() {
+    let t0 = Instant::now();
+    let path = url_file();
+    let mut f = Frontier::new(cfg(), Journal::create(&path).unwrap());
+    f.push(e("https://a.com/1", 0), t0);
+    f.push(e("https://a.com/2", 0), t0);
+    let Job::Robots { host, .. } = job(&mut f, t0) else {
+        panic!()
+    };
+    let slow = RobotsRules::from_response(200, b"User-agent: *\nCrawl-delay: 7", "mccrawl");
+    f.complete_robots(host, slow, ms(0), t0);
+    let t = t0 + s(7);
+    job(&mut f, t);
+    let outcome = Outcome::RateLimited {
+        elapsed: ms(0),
+        retry_after: Some(s(100)),
+    };
+    f.complete_page(host, outcome, t);
+    f.push(e("https://b.com/1", 0), t); // never contacted
+    let saved = save(&mut f, t + s(10));
+    drop(f);
+    // a.com asked for 100 s, of which 90 are left; its usual delay is 14 s, Crawl-delay doubled
+    // by the 429. b.com gets the minimum.
+    let now = Instant::now() + s(5000);
+    for (away, want) in [(0, 90), (30, 60), (76, 14), (80, 14), (100_000, 14)] {
+        let mut f = restore(cfg(), &path, &saved, s(away), now);
+        let waits = |f: &mut Frontier, t| match f.next(t) {
+            Next::WaitUntil(t) => t - now,
+            other => panic!("{away}: {other:?}"),
+        };
+        assert_eq!(waits(&mut f, now), s(1), "b.com after {away}");
+        assert!(matches!(job(&mut f, now + s(1)), Job::Robots { .. }));
+        assert_eq!(waits(&mut f, now + s(1)), s(want), "a.com after {away}");
+        // Its rules are fetched again before any page.
+        let j = job(&mut f, now + s(want));
+        assert!(matches!(j, Job::Robots { url, .. } if url.host_str() == Some("a.com")));
+    }
+    // A save can't make it wait forever, or overflow the clock.
+    let forever = saved.replace("\"wait_ms\":90000", &format!("\"wait_ms\":{}", u64::MAX));
+    assert_ne!(forever, saved);
+    let mut f = restore(cfg(), &path, &forever, s(0), now);
+    job(&mut f, now + s(1));
+    assert!(matches!(f.next(now + s(1)), Next::WaitUntil(t) if t == now + s(DAY)));
+    drop(f);
+    // Nor can it be about a host the URL file doesn't have.
+    let other = serde_json::from_str(&saved.replace("a.com", "c.com")).unwrap();
+    let e = Frontier::restore(cfg(), &path, &other, s(0), now).err();
+    assert!(e.unwrap().to_string().contains("nothing from c.com"));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn a_restored_host_keeps_its_failures_and_backoff_and_stays_dead() {
+    let t0 = Instant::now();
+    let path = url_file();
+    let mut f = Frontier::new(cfg(), Journal::create(&path).unwrap());
+    let restart = |f: Frontier, t: Instant| {
+        let mut f = f;
+        let saved = save(&mut f, t);
+        drop(f);
+        restore(cfg(), &path, &saved, s(0), t)
+    };
+    for i in 0..20 {
+        f.push(e(&format!("https://a.com/{i}"), 0), t0);
+    }
+    // Two 429s: the delay is 4 s, and after a restart the next good answer halves it to 2 s.
+    let mut h = allow(&mut f, t0);
+    let mut t = t0 + s(1);
+    let limited = Outcome::RateLimited {
+        elapsed: ms(0),
+        retry_after: None,
+    };
+    for wait in [2, 4] {
+        job(&mut f, t);
+        f.complete_page(h, limited, t);
+        t += s(wait);
+    }
+    f = restart(f, t);
+    assert!(matches!(f.next(t), Next::WaitUntil(u) if u == t + s(4)));
+    t += s(4);
+    h = allow(&mut f, t);
+    t += s(1);
+    job(&mut f, t);
+    f.complete_page(h, Outcome::Ok { elapsed: ms(0) }, t);
+    assert!(matches!(f.next(t), Next::WaitUntil(u) if u == t + s(2)));
+    // 5 failures in a row end it, restarts or not. 3 pages are over, so 12 + 5 are left...
+    for left in (0..5).rev() {
+        f = restart(f, t);
+        t += s(DAY);
+        h = allow(&mut f, t);
+        t += s(1);
+        job(&mut f, t);
+        f.complete_page(h, Outcome::NetworkError, t);
+        assert_eq!(f.stats().dead_hosts, usize::from(left == 0), "{left} left");
+    }
+    // ...and the 12 are dropped, once. So is a URL found later.
+    assert_eq!((f.stats().queued, f.stats().dropped_dead), (0, 12));
+    f.push(e("https://a.com/late", 0), t);
+    for _ in 0..2 {
+        f = restart(f, t);
+        assert!(!f.push(e("https://a.com/late", 0), t), "forgotten");
+        assert!(matches!(f.next(t + s(DAY)), Next::Done));
+        let st = f.stats();
+        assert_eq!((st.dead_hosts, st.queued, st.dropped_dead), (1, 0, 13));
+    }
+    drop(f);
+    std::fs::remove_file(&path).unwrap();
+
+    // robots.txt can't be reached: 3 attempts, restarts or not.
+    let path = url_file();
+    let mut f = Frontier::new(cfg(), Journal::create(&path).unwrap());
+    f.push(e("https://b.com/", 0), t0);
+    let mut t = t0;
+    for attempt in 1..=3 {
+        let Job::Robots { host, .. } = job(&mut f, t) else {
+            panic!()
+        };
+        f.complete_robots(host, RobotsRules::Unreachable, ms(0), t);
+        assert_eq!(f.stats().dead_hosts, usize::from(attempt == 3));
+        let saved = save(&mut f, t);
+        drop(f);
+        f = restore(cfg(), &path, &saved, s(0), t);
+        t += s(600);
+    }
+    std::fs::remove_file(&path).unwrap();
+}
+
 // ---------- randomized check of the politeness rules ----------
 //
-// Thousands of random operations (push, next, complete, retry, time jumps) against a small
-// model of what the rules allow. Fixed seeds, so every run replays the same operations.
+// Thousands of random operations (push, next, complete, retry, time jumps, saves, crashes)
+// against a small model of what the rules allow. Fixed seeds, so every run replays the same operations.
 
 /// xorshift64: tiny deterministic PRNG.
 struct Rng(u64);
@@ -591,10 +870,12 @@ fn sim_crawl_delay(n: u64) -> Duration {
 }
 
 /// What the rules say, tracked independently of the frontier.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Model {
     busy: HashSet<HostId>,
     earliest: HashMap<HostId, Instant>,
+    /// The wait after its last response, without `Retry-After`.
+    usual: HashMap<HostId, Duration>,
     robots_ok: HashSet<HostId>,
     robots_fails: HashMap<HostId, u32>,
     page_fails: HashMap<HostId, u32>,
@@ -612,9 +893,53 @@ struct Sim {
     rng: Rng,
     now: Instant,
     in_flight: Vec<Job>,
+    urls: PathBuf,
+    /// The last save, with the model as of then and the time.
+    saved: Option<(String, Model, Instant)>,
+    crashes: u32,
 }
 
 impl Sim {
+    fn save(&mut self) {
+        let mut m = self.m.clone();
+        // What is in flight will have to be done again.
+        for j in &self.in_flight {
+            if let Job::Page { host, .. } = j {
+                *m.pages.get_mut(host).unwrap() -= 1;
+                m.dispatched_pages -= 1;
+            }
+        }
+        m.busy.clear();
+        m.robots_ok.clear();
+        self.saved = Some((save(&mut self.f, self.now), m, self.now));
+    }
+
+    /// Back to the last save, some time later. Everything since never happened, except that any
+    /// host may have been contacted just now.
+    fn crash(&mut self) {
+        let Some((saved, m, at)) = &self.saved else {
+            return;
+        };
+        self.now += ms(self.rng.below(5000));
+        self.f = frontier(self.cfg.clone()); // the old one lets go of its file
+        self.f = restore(
+            self.cfg.clone(),
+            &self.urls,
+            saved,
+            self.now - *at,
+            self.now,
+        );
+        self.m = m.clone();
+        for host in 0..self.f.stats().hosts as HostId {
+            let usual = self.m.usual.get(&host).copied().unwrap_or_default();
+            let again = self.now + usual.max(self.cfg.min_delay);
+            let earliest = self.m.earliest.entry(host).or_insert(again);
+            *earliest = again.max(*earliest);
+        }
+        self.in_flight.clear();
+        self.crashes += 1;
+    }
+
     fn push_random(&mut self) {
         let n = self.rng.below(SIM_HOSTS);
         let path = if self.rng.below(4) == 0 {
@@ -701,6 +1026,7 @@ impl Sim {
                         .max(cfg.min_delay)
                         .max(elapsed.mul_f64(cfg.delay_factor));
                     m.earliest.insert(host, now + base);
+                    m.usual.insert(host, base);
                     let rules = RobotsRules::from_response(200, sim_robots(n), "mccrawl");
                     self.f.complete_robots(host, rules, elapsed, now);
                 }
@@ -745,6 +1071,7 @@ impl Sim {
                     .max(cfg.min_delay)
                     .max(elapsed.mul_f64(cfg.delay_factor));
                 m.earliest.insert(host, now + base.max(wait));
+                m.usual.insert(host, base);
                 self.f.complete_page(host, outcome, now);
                 if matches!(outcome, Outcome::NetworkError) && entry.retries < 2 {
                     let retry = UrlEntry {
@@ -775,17 +1102,26 @@ fn simulate(seed: u64) -> FrontierStats {
         robots_retry: s(10),
         max_robots_attempts: 3,
     };
+    let urls = url_file();
     let mut sim = Sim {
-        f: Frontier::new(cfg.clone()),
+        f: Frontier::new(cfg.clone(), Journal::create(&urls).unwrap()),
         cfg,
         m: Model::default(),
         rng: Rng(seed),
         now: Instant::now(),
         in_flight: Vec::new(),
+        urls,
+        saved: None,
+        crashes: 0,
     };
 
     // Random phase: URLs keep arriving while jobs start and finish in random order.
     for _ in 0..5_000 {
+        match sim.rng.below(200) {
+            0..=3 => sim.save(),
+            4 => sim.crash(),
+            _ => {}
+        }
         match sim.rng.below(10) {
             0..=1 => sim.push_random(),
             2..=4 if !sim.in_flight.is_empty() => sim.complete_random(),
@@ -830,6 +1166,8 @@ fn simulate(seed: u64) -> FrontierStats {
         "seed {seed}: URLs lost or duplicated"
     );
     assert!(m.dispatched_pages > 0, "seed {seed}: fetched nothing");
+    assert!(sim.crashes > 5, "seed {seed}: {} crashes", sim.crashes);
+    std::fs::remove_file(&sim.urls).unwrap();
     st
 }
 

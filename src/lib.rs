@@ -1,7 +1,9 @@
+pub mod checkpoint;
 pub mod crawler;
 pub mod dedup;
 pub mod fetch;
 pub mod frontier;
+pub mod journal;
 pub mod metrics;
 pub mod mockweb;
 pub mod parse;

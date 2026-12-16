@@ -80,8 +80,9 @@ pub struct Totals {
 // -----------------------------------------------------------------------------
 
 impl Totals {
-    /// Adds another worker's counts. The wall time stays: they ran side by side.
+    /// Adds another worker's counts. The wall time is the longest: they ran side by side.
     pub fn add(&mut self, other: Totals) {
+        self.wall = self.wall.max(other.wall);
         let (t, o) = (&mut self.tally, other.tally);
         t.pages += o.pages;
         t.bytes += o.bytes;
@@ -278,7 +279,8 @@ impl Progress {
     /// mean p50 and the worst p99); the report's are exact.
     pub fn sum(parts: &[Progress], elapsed: Duration) -> Progress {
         let mut all = Progress {
-            elapsed,
+            // The workers' own goes on from before the crawl was resumed.
+            elapsed: parts.iter().map(|p| p.elapsed).fold(elapsed, Ord::max),
             stopping: parts.iter().any(|p| p.stopping),
             // Down for everyone who still has something to fetch.
             paused: parts.iter().any(|p| p.paused)

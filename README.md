@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** part 1 (the core crawler) is done. Part 2 (scaling out) is under way: a crawl can now be [split between processes](#splitting-a-crawl-between-processes); saving and resuming, and a to-do list on disk, come next. 209 tests. Results are [below](#results).
+> **Status:** part 1 (the core crawler) is done. Part 2 (scaling out) is under way: a crawl can be [split between processes](#splitting-a-crawl-between-processes), [stopped or killed and resumed](#saving-and-resuming), and its to-do list lives on disk; trying all three on the real web is what's left. 227 tests. Results are [below](#results).
 
 ## How it works
 
@@ -23,11 +23,10 @@ flowchart LR
     end
 
     F -- "next URL that is allowed now" --> FT["Downloaders<br/>many at once"]
-    FT -- "how it went, how long it took" --> F
     FT -- "HTML pages" --> P["Readers<br/>pull out links and text,<br/>one per CPU core"]
-    FT -- "errors, non-HTML: just log them" --> ST
-    P -- "new links, cleaned up,<br/>skipped if seen before" --> F
-    P -- "title, text, links, fingerprint" --> ST["Saver<br/>writes everything to disk"]
+    P -- "title, text, links, fingerprint" --> FT
+    FT -- "how it went, the page,<br/>its links" --> F
+    F -- "the page" --> ST["Saver<br/>writes everything to disk"]
     ST --> OUT[("Web archive .warc.gz<br/>pages.jsonl · report.json")]
 ```
 
@@ -35,7 +34,7 @@ In words:
 1. The scheduler picks the next URL that is allowed to be downloaded right now.
 2. A downloader fetches it. Many downloads run at the same time.
 3. HTML pages go to a reader, which pulls out the links, title and text.
-4. New links go back onto the to-do list, and everything gets saved to disk.
+4. The result goes back to the scheduler as one piece: new links join the to-do list (cleaned up, and skipped if seen before) and the page goes to disk.
 5. This repeats until the page budget is used up or there is nothing left to do.
 
 If the readers fall behind, the downloaders wait, so memory never fills up with unread pages.
@@ -115,9 +114,22 @@ flowchart TB
 - **The settings are totals.** The page budget, the download slots and `--max-rate` are split evenly, so the limits that suit your network still hold.
 - **Knowing when it's over is the tricky part.** A worker with nothing to do may get a link a moment later. The coordinator ends the crawl only after asking everyone twice in a row and hearing that all are idle, every link sent has arrived, and nothing was sent in between (Mattern's four-counter method).
 - **Ctrl-C loses nothing:** links on their way between workers still arrive and are counted before the workers finish.
-- **Crashes are clean:** if a worker dies, the others finish their downloads and stop, and the error names it. If the coordinator dies, the workers stop by themselves.
+- **Crashes are clean:** if a worker dies, the others finish their downloads and stop, and the error names it. If the coordinator dies, the workers stop by themselves. Either way the crawl can be resumed.
 
-Limits: copies of a page are only spotted within one worker's sites, and a worker that runs out of links doesn't take over another's share of the budget.
+Limits: all workers run on one machine; copies of a page are only spotted within one worker's sites; a worker that runs out of links doesn't take over another's share of the budget; and two sites on the same server count as two sites, so that server can get two requests at once.
+
+### Saving and resuming
+
+A crawl can be stopped with Ctrl-C, or crash, or lose power, and be carried on later with `mccrawl crawl --resume <its folder>`. Every page ends up in the output exactly once.
+
+- **The to-do list is a file.** Every URL is written to `queue.jsonl` once, when it is found, and crossed off with one more line when it has been dealt with. Memory only holds where in the file each waiting URL is and how important it is: 16 bytes.
+- **So a save is small.** The big files only ever grow. A save (`checkpoint.json`, every minute and on Ctrl-C) just notes how long each one is, plus the counters and how each site is doing: failures, how long to wait.
+- **A save is one exact moment.** One part of the program, the scheduler, handles a finished download in a single step: the page, its links and its site's state. A save falls between two such steps, never in the middle of one.
+- **After a crash,** whatever the files got after the last save is cut off, and those pages are downloaded again: at most a minute's worth. Downloads that were running go back on the list.
+- **Sites don't suffer for it.** Each one first waits out what was left of its wait, and at least its usual delay, since it may have been visited right before the crash. Its `robots.txt` is read again.
+- **Split crawls** save all workers at the same moment, so that a link one worker has sent is one the other has received. After a hard crash, the few links on their way at that very moment can be missing. Ctrl-C loses none.
+
+Both files are deleted once the crawl is finished.
 
 ## Results
 
@@ -154,6 +166,20 @@ Measured later on the same laptop, under native Linux.
 | 8 | 16 | 9,796 | 4.9× |
 
 It falls short of 8× because all the cores share one chip's memory and power, not because of the links: a fake web with no links between sites, so nothing for the workers to send each other, gives the same 4.9×.
+
+### The to-do list on disk
+
+Memory for the to-do list alone, filled with new URLs from 10,000 sites, before and after it moved to a file:
+
+| URLs waiting | All in memory | On disk | The file |
+|---:|---:|---:|---:|
+| 1,000,000 | 274 MB | 54 MB | 229 MB |
+| 3,000,000 | 829 MB | 121 MB | 693 MB |
+| 10,000,000 | 2,342 MB | 377 MB | 2,315 MB |
+
+About 40 bytes a URL stay in memory: its place in the file, and its hash in the table of URLs already seen. It does still grow with the crawl. In a whole raw-mode crawl with 2.4 million URLs waiting at the end, the peak fell from about 1,000 MB to 380 MB. Top speed stayed the same within the noise: over 9 pairs of runs, old against new, the new one was 1% slower on average, and anywhere from 5% slower to 4% faster.
+
+**Crash test:** a 300,000-page raw-mode crawl, killed with `kill -9` five times and resumed each time, as one process and again as four workers. Both ended with exactly 300,000 rows and no page saved twice, and `warcio` read every web archive cleanly.
 
 ### What profiling found
 
@@ -205,6 +231,9 @@ mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://examp
 # The same crawl, split between 4 processes
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --workers 4
 
+# Carry on a crawl that was stopped or crashed, with the settings it had
+mccrawl crawl --resume ~/mccrawl-data/run-<id>
+
 # Serve the fake web, to point a crawl at it (prints a curl example)
 mccrawl mockweb --hosts 10000 --port 8080
 
@@ -217,7 +246,7 @@ mccrawl bench --mode raw --workers 1,2,4,8 --concurrency 256
 uv run --with warcio python tests/warc_check.py ~/mccrawl-data/run-<id>
 ```
 
-A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fetch: title, text, links, fingerprints) and `report.json` (the numbers above) to `~/mccrawl-data/` unless `--out` says otherwise. Ctrl-C stops it gracefully and still saves everything; a second Ctrl-C quits at once. `--theme mocha` switches the colors.
+A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fetch: title, text, links, fingerprints) and `report.json` (the numbers above) to `~/mccrawl-data/` unless `--out` says otherwise. Ctrl-C stops it gracefully, saves everything and prints the command that carries it on; a second Ctrl-C quits at once, back to the last save. `--theme mocha` switches the colors.
 
 With `--workers N`, each worker writes its own `worker-0/`, `worker-1/`, … with all of these files, and the `report.json` next to them adds them up. To read every row: `cat run-<id>/worker-*/pages.jsonl`.
 
@@ -230,7 +259,7 @@ Each part gets its own design, plan and build.
 ```mermaid
 flowchart LR
     SP1["1 · Core crawler<br/>fast and polite<br/>(done)"]:::done
-    SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(under way)"]
+    SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(built; real crawls next)"]
     SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages"]
     SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser"]
     SP5["5 · Search<br/>rate page quality, search<br/>the crawl by meaning"]

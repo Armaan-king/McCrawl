@@ -686,7 +686,7 @@ pub fn summary(
         1 => "pages.jsonl".to_owned(),
         n => format!("worker-0 to worker-{}", n - 1),
     };
-    vec![
+    let mut lines = vec![
         spread(&title, &k.value(&clock(wall))),
         String::new(),
         format!(
@@ -712,7 +712,12 @@ pub fn summary(
             "          {}",
             k.label(&format!("{rows} · report.json · {files} WARC {noun}"))
         ),
-    ]
+    ];
+    if stopped_early {
+        let command = format!("mccrawl crawl --resume {out}");
+        lines.push(format!("  {}{}", k.label("resume  "), k.value(&command)));
+    }
+    lines
 }
 
 // -----------------------------------------------------------------------------

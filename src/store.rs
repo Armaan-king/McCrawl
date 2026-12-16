@@ -6,7 +6,7 @@
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     thread::{self, JoinHandle},
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::{Receiver, error::TryRecvError};
 use xxhash_rust::xxh3::xxh3_128;
 
-use crate::dedup::NearDupIndex;
+use crate::{dedup::NearDupIndex, journal::named};
 
 /// One row of `pages.jsonl`. Every fetch gets one, errors and non-HTML pages included.
 #[derive(Serialize, Default, Debug)]
@@ -75,6 +75,27 @@ pub struct StoreMsg {
     pub simhash: Option<u64>,
     pub body_hash: Option<u64>,
     pub warc: Option<WarcRecord>,
+}
+
+// -----------------------------------------------------------------------------
+
+/// What the store thread is sent.
+#[allow(clippy::large_enum_variant)] // nearly every message is a page
+pub enum ToStore {
+    Page(StoreMsg),
+    /// Syncs everything up to here to disk, then calls this with where the files end.
+    Save(Box<dyn FnOnce(Mark) -> io::Result<()> + Send>),
+}
+
+// -----------------------------------------------------------------------------
+
+/// How far the output files had got at some moment, for `Store::resume`.
+#[derive(Serialize, Deserialize, Default, Debug, Clone)]
+pub struct Mark {
+    pages_len: u64,
+    /// The last WARC file's; the ones before it are complete.
+    warc_len: u64,
+    summary: StoreSummary,
 }
 
 // -----------------------------------------------------------------------------
@@ -239,9 +260,32 @@ fn response(url: &str, unix_secs: u64, p: &WarcPayload) -> WarcRecord {
 
 // -----------------------------------------------------------------------------
 
+fn warc_name(index: u32) -> String {
+    format!("crawl-{index:05}.warc.gz")
+}
+
+// -----------------------------------------------------------------------------
+
+/// Opens a file to append to, cut back to its first `len` bytes.
+fn cut(path: &Path, len: u64) -> io::Result<File> {
+    let open = || {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        if file.metadata()?.len() < len {
+            let why = "it is shorter than when the crawl was saved";
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        file.set_len(len)?;
+        file.seek(SeekFrom::End(0))?;
+        Ok(file)
+    };
+    open().map_err(|e| named(path, e))
+}
+
+// -----------------------------------------------------------------------------
+
 /// Creates `crawl-{index:05}.warc.gz`, never overwriting one, and writes its `warcinfo` record.
 fn new_file(dir: &Path, index: u32) -> io::Result<(BufWriter<File>, u64)> {
-    let name = format!("crawl-{index:05}.warc.gz");
+    let name = warc_name(index);
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -294,6 +338,33 @@ impl WarcWriter {
 
     // -------------------------------------------------------------------------
 
+    /// Carries on with the files as they were at `mark`.
+    fn resume(dir: &Path, rotate_at: u64, mark: &Mark) -> io::Result<Self> {
+        let StoreSummary {
+            warc_files: files,
+            warc_records: records,
+            ..
+        } = mark.summary;
+        let last = dir.join(warc_name(files.saturating_sub(1)));
+        let file = BufWriter::with_capacity(1 << 16, cut(&last, mark.warc_len)?);
+        // Files started after the mark.
+        let mut next = files;
+        while dir.join(warc_name(next)).exists() {
+            fs::remove_file(dir.join(warc_name(next)))?;
+            next += 1;
+        }
+        Ok(Self {
+            dir: dir.to_owned(),
+            rotate_at,
+            file,
+            file_bytes: mark.warc_len,
+            files,
+            records,
+        })
+    }
+
+    // -------------------------------------------------------------------------
+
     pub fn write_response(&mut self, url: &str, unix_secs: u64, p: &WarcPayload) -> io::Result<()> {
         self.append(&response(url, unix_secs, p))
     }
@@ -305,7 +376,7 @@ impl WarcWriter {
     /// `warcinfo`, except the only file of a crawl that archived nothing.
     fn append(&mut self, record: &WarcRecord) -> io::Result<()> {
         if self.records > 0 && self.file_bytes >= self.rotate_at {
-            self.file.flush()?;
+            self.sync()?; // a later save only syncs the new file
             (self.file, self.file_bytes) = new_file(&self.dir, self.files)?;
             self.files += 1;
         }
@@ -319,6 +390,13 @@ impl WarcWriter {
 
     pub fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
+    }
+
+    // -------------------------------------------------------------------------
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.file.flush()?;
+        self.file.get_ref().sync_data()
     }
 }
 
@@ -355,6 +433,44 @@ impl Store {
             near: NearDupIndex::default(),
             urls: Vec::new(),
             summary: StoreSummary::default(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+
+    /// Carries on with the output in `dir` as it was at `mark`: whatever was written after it is
+    /// cut off, and the duplicate indexes are rebuilt from the rows.
+    pub fn resume(dir: &Path, rotate_at: u64, mark: &Mark) -> io::Result<Self> {
+        #[derive(Deserialize)]
+        struct Row {
+            url: String,
+            simhash: Option<String>,
+            body_hash: Option<String>,
+        }
+        let unhex = |h: Option<String>| h.and_then(|h| u64::from_str_radix(&h, 16).ok());
+        let warc = WarcWriter::resume(dir, rotate_at, mark)?;
+        let mut file = cut(&dir.join("pages.jsonl"), mark.pages_len)?;
+        file.rewind()?;
+        let mut rows = BufReader::with_capacity(1 << 16, file);
+        let (mut bodies, mut near) = (HashSet::new(), NearDupIndex::default());
+        let (mut urls, mut line) = (Vec::new(), String::new());
+        while rows.read_line(&mut line)? > 0 {
+            let row: Row = serde_json::from_str(&line)?;
+            bodies.extend(unhex(row.body_hash));
+            if let Some(fp) = unhex(row.simhash).filter(|&fp| fp != 0) {
+                near.insert(fp, urls.len() as u32);
+                urls.push(row.url);
+            }
+            line.clear();
+        }
+        Ok(Self {
+            // Read to its end, which is where the next row goes.
+            jsonl: BufWriter::with_capacity(1 << 16, rows.into_inner()),
+            warc,
+            bodies,
+            near,
+            urls,
+            summary: mark.summary.clone(),
         })
     }
 
@@ -403,13 +519,33 @@ impl Store {
 
     // -------------------------------------------------------------------------
 
-    pub fn finish(mut self) -> io::Result<StoreSummary> {
-        self.flush()?;
-        Ok(StoreSummary {
+    /// Where the files end now, once everything up to there is safely on disk.
+    pub fn mark(&mut self) -> io::Result<Mark> {
+        self.jsonl.flush()?;
+        self.jsonl.get_ref().sync_data()?;
+        self.warc.sync()?;
+        Ok(Mark {
+            pages_len: self.jsonl.get_ref().metadata()?.len(),
+            warc_len: self.warc.file_bytes,
+            summary: self.summary(),
+        })
+    }
+
+    // -------------------------------------------------------------------------
+
+    fn summary(&self) -> StoreSummary {
+        StoreSummary {
             warc_records: self.warc.records,
             warc_files: self.warc.files,
-            ..self.summary
-        })
+            ..self.summary.clone()
+        }
+    }
+
+    // -------------------------------------------------------------------------
+
+    pub fn finish(mut self) -> io::Result<StoreSummary> {
+        self.flush()?;
+        Ok(self.summary())
     }
 }
 
@@ -424,7 +560,7 @@ fn hex(v: u64) -> String {
 /// Runs `store` on its own thread until every sender is dropped, then finishes it. It flushes
 /// whenever the channel runs empty, so the output on disk is current whenever the crawl pauses.
 /// On a write error the thread stops and returns it; the senders then see a closed channel.
-pub fn spawn(mut store: Store, mut rx: Receiver<StoreMsg>) -> JoinHandle<io::Result<StoreSummary>> {
+pub fn spawn(mut store: Store, mut rx: Receiver<ToStore>) -> JoinHandle<io::Result<StoreSummary>> {
     thread::Builder::new()
         .name("store".into())
         .spawn(move || {
@@ -440,7 +576,10 @@ pub fn spawn(mut store: Store, mut rx: Receiver<StoreMsg>) -> JoinHandle<io::Res
                     }
                     Err(TryRecvError::Disconnected) => break,
                 };
-                store.write(m)?;
+                match m {
+                    ToStore::Page(page) => store.write(page)?,
+                    ToStore::Save(then) => then(store.mark()?)?,
+                }
             }
             store.finish()
         })

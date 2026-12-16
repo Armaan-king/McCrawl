@@ -179,6 +179,8 @@ fn help_lists_every_command_and_flag() {
         "--min-delay-ms",
         "--max-rate",
         "--workers",
+        "--save-every-ms",
+        "--resume",
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
@@ -203,7 +205,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         mccrawl(&args)
     };
     // Usage errors: clap's exit code 2.
-    let usage: [&[&str]; 16] = [
+    let usage: [&[&str]; 19] = [
         &[],
         &["--contact", CONTACT, "--budget", "0"],
         &["--contact", CONTACT, "--budget", "-1"],
@@ -218,6 +220,9 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--contact", CONTACT, "--max-rate", "fast"],
         &["--contact", CONTACT, "--workers", "0"],
         &["--contact", CONTACT, "--workers", "257"],
+        &["--contact", CONTACT, "--save-every-ms", "0"],
+        &["--contact", CONTACT, "--save-every-ms", "86400001"],
+        &["--resume", "somewhere"], // it has seeds and an output directory of its own
         &["--contact", CONTACT, "--theme", "neon"],
         &["--contact", CONTACT, "--bogus"],
     ];
@@ -227,6 +232,17 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         assert!(!out.exists(), "{extra:?} created the output");
     }
     assert!(text(&crawl(&[]).stderr).contains("--contact"));
+    for setting in [
+        ["--budget", "5"],
+        ["--workers", "2"],
+        ["--contact", CONTACT],
+    ] {
+        let o = mccrawl(&["crawl", "--resume", s(&d), setting[0], setting[1]]);
+        assert_eq!(o.status.code(), Some(2), "{setting:?}");
+    }
+    let o = mccrawl(&["crawl", "--resume", s(&d), "--theme", "mocha"]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("error: there is no saved crawl in"));
     // Errors found by the crawler: exit code 1, one plain `error:` line.
     let o = crawl(&["--contact", "not a contact"]);
     let err = text(&o.stderr);
@@ -436,6 +452,39 @@ fn a_stop_signal_ends_the_crawl_gracefully_and_a_second_quits_at_once() {
     let report = json(&out.join("report.json"));
     // 50 ms answers, then k = 5 × 50 ms between them: about 3 pages a second.
     assert!(report["pages"].as_u64().unwrap() >= 10, "{report}");
+
+    // The command it ends with carries it on, with the pages and the time it had.
+    let resume = format!("resume  mccrawl crawl --resume {}", s(&out));
+    assert!(stdout.contains(&resume), "{stdout}");
+    let mut child = start(
+        command(&["crawl", "--resume", s(&out)])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped()),
+    );
+    std::thread::sleep(Duration::from_millis(1500));
+    signal(&child, libc::SIGINT);
+    let status = wait(&mut child, Duration::from_secs(5)).expect("still running after Ctrl-C");
+    let stderr = read_all(child.stderr.take());
+    assert!(status.success(), "{status:?}: {stderr}");
+    assert!(
+        stderr.contains("carrying on · budget 100,000 · 128 slots"),
+        "{stderr}"
+    );
+    let longer = json(&out.join("report.json"));
+    let more = |key: &str| longer[key].as_f64().unwrap() - report[key].as_f64().unwrap();
+    assert!(more("pages") >= 1.0 && more("wall_secs") >= 1.0, "{longer}");
+    assert!(more("cpu_secs") >= 0.0, "{longer}");
+    // Starting anew in there is refused, but there is a way on.
+    let mut child = crawl("/endless/0", &out);
+    let stderr = read_all(child.stderr.take());
+    assert!(stderr.contains("pick another --out"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "carry on with: mccrawl crawl --resume {}",
+            s(&out)
+        )),
+        "{stderr}"
+    );
 
     // A fetch that never ends: SIGTERM starts the 10 s grace period, and a second signal
     // quits at once with 130.

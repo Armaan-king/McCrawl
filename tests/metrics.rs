@@ -449,9 +449,9 @@ fn totals_of_several_workers_add_up_to_one_report() {
     assert_eq!((r.retries, r.redirects, r.non_html), (3, 6, 9));
     assert_eq!((r.robots_fetches, r.outages, r.excused), (12, 15, 18));
     assert!((r.idle_slot_secs - 0.3).abs() < 1e-9 && (r.outage_secs - 0.6).abs() < 1e-9);
-    // Exact percentiles over everyone's pages; the two ran side by side, so one wall time.
+    // Exact percentiles over everyone's pages; the two ran side by side, so the longest time.
     assert_eq!((r.latency_p50_ms, r.latency_p99_ms), (3, 100));
-    assert_eq!((r.wall_secs, r.pages_per_sec), (1.0, 5.0));
+    assert_eq!((r.wall_secs, r.pages_per_sec), (2.0, 2.5));
     let f = &r.frontier;
     assert_eq!((f.hosts, f.dead_hosts, f.queued), (30, 3, 300));
     assert_eq!(

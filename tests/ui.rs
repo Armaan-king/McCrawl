@@ -541,6 +541,7 @@ fn the_summary_says_what_was_fetched_and_where_it_went() {
         early[6],
         "          pages.jsonl · report.json · 1 WARC file"
     );
+    assert_eq!(early[7..], ["  resume  mccrawl crawl --resume /data"]);
 }
 
 #[test]
