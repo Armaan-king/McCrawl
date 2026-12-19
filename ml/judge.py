@@ -2,6 +2,7 @@
 
     HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py train   # learn from the rated pages, save data/judge.npz
     HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py test    # the locked test: runs once, then shows the saved result
+    HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py score   # every scored page -> data/judge_scores.jsonl, {url, p}
 
 How it works. The FineWeb-Edu encoder, frozen, reads the page's main text in chunks of 510 tokens, the
 first 4 chunks at most. Each chunk gives a summary of 768 numbers (the last layer's [CLS] vector, scaled
@@ -27,36 +28,50 @@ from score import MODEL, REVISION
 
 CHUNK, CHUNKS = 510, 4            # tokens per chunk (512 minus [CLS] and [SEP]), chunks read per page
 L2, STEPS, RATE = 1.0, 2000, 0.05  # the head's penalty, gradient steps and step size
+PAGES = Path("data/pages.jsonl")
 CLAUDE = Path("data/claude_ratings.jsonl")
 JUDGE = Path("data/judge.npz")
 RESULT = Path("data/judge_test.json")
+SCORES = Path("data/judge_scores.jsonl")
 
 
 def page_rows(urls):
     """{url: row of data/pages.jsonl} for these urls."""
     rows = {}
-    for line in open("data/pages.jsonl"):
+    for line in PAGES.open():
         row = json.loads(line)
         if row["url"] in urls:
             rows[row["url"]] = row
     return rows
 
 
-def features(texts):
-    """1,536 features per text: the average and the maximum of its chunks' [CLS] vectors."""
+def features(texts, group=1024, batch=64):
+    """1,536 features per text: the average and the maximum of its chunks' [CLS] vectors.
+    Texts go in groups; within a group, chunks of many texts share a batch, shortest first (little padding)."""
     tok = AutoTokenizer.from_pretrained(MODEL, revision=REVISION)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = AutoModelForSequenceClassification.from_pretrained(MODEL, revision=REVISION).to(device).eval()
+    encoder = AutoModelForSequenceClassification.from_pretrained(MODEL, revision=REVISION).base_model.to(device).eval()
     out = []
-    with torch.inference_mode():
-        for text in texts:
-            ids = tok(text, add_special_tokens=False, verbose=False)["input_ids"]
-            chunks = [ids[i:i + CHUNK] for i in range(0, max(1, len(ids)), CHUNK)][:CHUNKS]
-            batch = tok.pad({"input_ids": [[tok.cls_token_id] + c + [tok.sep_token_id] for c in chunks]},
-                            return_tensors="pt").to(device)
-            cls = model(**batch, output_hidden_states=True).hidden_states[-1][:, 0]
-            cls = torch.nn.functional.normalize(cls, dim=-1).float().cpu().numpy()
-            out.append(np.r_[cls.mean(0), cls.max(0)])
+    for start in range(0, len(texts), group):
+        if len(texts) > group:
+            print(f"\r  {start:,} of {len(texts):,} pages", end="", flush=True)
+        chunks, counts = [], []
+        for ids in tok(texts[start:start + group], add_special_tokens=False, truncation=True,
+                       max_length=CHUNK * CHUNKS)["input_ids"]:
+            starts = range(0, max(1, len(ids)), CHUNK)
+            chunks += [[tok.cls_token_id] + ids[i:i + CHUNK] + [tok.sep_token_id] for i in starts]
+            counts.append(len(starts))
+        cls = np.zeros((len(chunks), encoder.config.hidden_size), np.float32)
+        order = sorted(range(len(chunks)), key=lambda k: len(chunks[k]))
+        with torch.inference_mode():
+            for at in range(0, len(order), batch):
+                ks = order[at:at + batch]
+                x = tok.pad({"input_ids": [chunks[k] for k in ks]}, return_tensors="pt").to(device)
+                v = encoder(**x).last_hidden_state[:, 0]
+                cls[ks] = torch.nn.functional.normalize(v, dim=-1).float().cpu().numpy()
+        out += [np.r_[c.mean(0), c.max(0)] for c in np.split(cls, np.cumsum(counts)[:-1])]
+    if len(texts) > group:
+        print(f"\r  {len(texts):,} of {len(texts):,} pages")
     return np.array(out)
 
 
@@ -148,8 +163,29 @@ def test():
     print(f"saved {RESULT}; this test will not run again")
 
 
+def score():
+    """The judge's chance of good for every page that has text to judge (skipped pages get no line)."""
+    if not JUDGE.exists():
+        sys.exit(f"no {JUDGE}: run `train` first")
+    j = np.load(JUDGE)
+    urls, texts = [], []
+    for line in PAGES.open():
+        row = json.loads(line)
+        if not row["skip"]:
+            urls.append(row["url"])
+            texts.append(row["text"])
+    if not urls:
+        sys.exit(f"no page with text to judge in {PAGES}")
+    print(f"scoring {len(urls):,} pages")
+    p = predict((j["mu"], j["sd"], j["w"]), features(texts))
+    with SCORES.open("w") as f:
+        for u, q in zip(urls, p):
+            f.write(json.dumps({"url": u, "p": round(float(q), 4)}) + "\n")
+    print(f"{(p >= 0.5).mean():.0%} judged good (p >= 0.5); saved {SCORES}")
+
+
 if __name__ == "__main__":
-    commands = {"train": train, "test": test}
+    commands = {"train": train, "test": test, "score": score}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     commands[sys.argv[1]]()
