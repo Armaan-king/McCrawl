@@ -2,6 +2,7 @@
 downloading it.
 
     .venv/bin/python ml/guesser.py train   # learn from data/links.jsonl (training sites only), save data/guesser.npz
+    .venv/bin/python ml/guesser.py test    # the locked test on the test sites: runs once, then shows the saved result
 
 What it sees, per link (a row of data/links.jsonl, made by ml/links.py):
 - the words of the link text ("a:", or "a:" alone if it has none), and of the target URL's site name
@@ -20,13 +21,15 @@ Test sites, kept for step 6: whole sites (hosts) sorted, shuffled with random.Ra
 turn until they hold 20% of the target pages. They are written once to data/guesser_test_sites.txt and
 read from there afterwards, so a rebuilt link table can't move them. A link is a test link if both its
 pages are on test sites, a training link if neither is; links between the two are not used. Training
-stops if a training link touches a test site.
+stops if a training link touches a test site. `test` scores the test links once, writes
+data/guesser_test.json, and refuses to run again.
 """
 import json
 import random
 import re
 import sys
 from collections import Counter
+from datetime import date
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -42,6 +45,7 @@ TOP = 0.2                              # the check's second number: share good a
 LINKS = Path("data/links.jsonl")
 TEST_SITES = Path("data/guesser_test_sites.txt")
 GUESSER = Path("data/guesser.npz")
+RESULT = Path("data/guesser_test.json")
 _slots = {}
 
 
@@ -231,8 +235,37 @@ def train():
     print(f"saved {GUESSER}")
 
 
+def test():
+    """The locked test, once: both saved versions on the links between test sites."""
+    if RESULT.exists():
+        sys.exit(f"the locked test has been run already (it runs once). Its result, {RESULT}:\n{RESULT.read_text()}")
+    if not GUESSER.exists() or not TEST_SITES.exists():
+        sys.exit(f"no {GUESSER} or {TEST_SITES}: run `train` first")
+    z = np.load(GUESSER)
+    if (int(z["buckets"]), int(z["max_depth"]), str(z["hash"])) != (BUCKETS, MAX_DEPTH, "fnv1a-64"):
+        sys.exit(f"{GUESSER} was made with other feature settings: run `train` again")
+    rows = [json.loads(line) for line in LINKS.open()]
+    held = set(TEST_SITES.read_text().split())
+    rows = [rows[i] for i in sides(rows, held)[1]]
+    if not rows:
+        sys.exit(f"no link in {LINKS} has both pages on a test site")
+    F, wt = features(rows), weights(rows)
+    good = np.array([r["dst_p"] >= 0.5 for r in rows])
+    result = {"date": str(date.today()), "links": len(rows), "pages": len({r["dst"] for r in rows}),
+              "sites": len({host(r["dst"]) for r in rows}), "good": round(float((wt * good).sum() / wt.sum()), 3)}
+    for name, model, f in (("with_src", (z["w"], float(z["b"])), F), ("without_src", (z["w_nosrc"], float(z["b_nosrc"])), without_src(F))):
+        p = predict(model, f, len(rows))
+        result[name] = {"auc": round(auc(good, p, wt), 3), "top": round(top_share(good, p, wt), 3)}
+    RESULT.write_text(json.dumps(result, indent=1) + "\n")
+    print(f"locked test, {result['links']:,} links to {result['pages']:,} pages on {result['sites']:,} sites, "
+          f"each page counted once ({result['good']:.1%} of them good):")
+    for name, label in (("with_src", "with the linking page's score"), ("without_src", "without it")):
+        print(f"  {label:<30} AUC {result[name]['auc']:.3f}, good among its top {TOP:.0%} of links: {result[name]['top']:.1%}")
+    print(f"saved {RESULT}; this test will not run again")
+
+
 if __name__ == "__main__":
-    commands = {"train": train}
+    commands = {"train": train, "test": test}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     commands[sys.argv[1]]()
