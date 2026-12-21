@@ -59,16 +59,19 @@ fn settings_survive_a_trip_through_json() {
         save_every: Duration::from_millis(250),
         resume: true,
         guesser: Some(PathBuf::from("/g/ü")),
+        explore: 0.07,
         ..CrawlConfig::new(seeds, PathBuf::from("/out put/ü"))
     };
     let back: CrawlConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(format!("{back:?}"), format!("{cfg:?}"));
-    // Saved before the guesser existed: breadth-first, as it was.
+    // Saved before the guesser and `explore` existed: breadth-first, nothing at random, as it was.
     let mut old = serde_json::to_value(&cfg).unwrap();
     old.as_object_mut().unwrap().remove("guesser").unwrap();
+    old.as_object_mut().unwrap().remove("explore").unwrap();
     let back: CrawlConfig = serde_json::from_value(old).unwrap();
-    assert_eq!(back.guesser, None);
-    assert_eq!(CrawlConfig::new(Vec::new(), PathBuf::new()).guesser, None);
+    assert_eq!((back.guesser, back.explore), (None, 0.0));
+    let new = CrawlConfig::new(Vec::new(), PathBuf::new());
+    assert_eq!((new.guesser, new.explore), (None, 0.0));
 }
 
 fn out_dir(name: &str) -> PathBuf {
@@ -988,6 +991,27 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
             },
         ),
         (
+            "explore too big",
+            CrawlConfig {
+                explore: 1.1,
+                ..base()
+            },
+        ),
+        (
+            "explore negative",
+            CrawlConfig {
+                explore: -0.1,
+                ..base()
+            },
+        ),
+        (
+            "explore NaN",
+            CrawlConfig {
+                explore: f64::NAN,
+                ..base()
+            },
+        ),
+        (
             "outage_pause",
             CrawlConfig {
                 outage_pause: past_day,
@@ -1420,6 +1444,49 @@ async fn the_guesser_fetches_the_likeliest_links_first() {
     };
     assert_eq!(order("a.test", Some(model.clone())).await, vec!["good"; 10]);
     assert_eq!(order("b.test", None).await, vec!["bad"; 10]);
+    std::fs::remove_dir_all(&model).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn links_picked_at_random_are_fetched_whatever_the_guesser_says() {
+    let site = serve(|_, path, _| match path {
+        "/" => Reply::html(
+            "<a href=/bad-1>bad</a> <a href=/good-1>good</a> <a href=/bad-moved>bad</a> \
+             <a href=/good-2>good</a>",
+        ),
+        "/bad-moved" => Reply::new(302).header("location", "/target"),
+        _ => Reply::html("x"),
+    })
+    .await;
+    let model = out_dir("explore-model");
+    common::word_model(&model, &[("a:good", 5.0)]);
+    let out = out_dir("explore");
+    let cfg = CrawlConfig {
+        guesser: Some(model.clone()),
+        explore: 1.0,
+        ..config(
+            vec![site.url("a.test", "/")],
+            &out,
+            site.resolve(&["a.test"]),
+        )
+    };
+    assert_eq!(crawl(cfg).await.unwrap().pages, 6);
+    let got: Vec<_> = rows(&out)
+        .iter()
+        .map(|r| {
+            let url = r["url"].as_str().unwrap();
+            let path = url[url.rfind('/').unwrap()..].to_owned();
+            (path, r["priority"].as_i64().unwrap())
+        })
+        .collect();
+    // The order of the page: the guesser had no say. A redirect stays marked.
+    let want = ["/bad-1", "/good-1", "/bad-moved", "/good-2", "/target"].map(|p| (p.into(), 1));
+    assert_eq!(got[0], ("/".to_owned(), 0));
+    assert_eq!(got[1..], want);
+    let report: Value =
+        serde_json::from_slice(&std::fs::read(out.join("report.json")).unwrap()).unwrap();
+    assert_eq!(report["config"]["explore"], 1.0);
+    std::fs::remove_dir_all(&out).ok();
     std::fs::remove_dir_all(&model).ok();
 }
 

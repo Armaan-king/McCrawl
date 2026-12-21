@@ -111,6 +111,10 @@ pub struct CrawlConfig {
     /// The link guesser's directory (`ml/guesser.py export`): each link is queued by its chance of
     /// leading to a good page, best first. `None`: breadth-first (by depth), as older saves were.
     pub guesser: Option<PathBuf>,
+    /// The share of the budget, about, for links picked at random instead of by priority, to learn
+    /// what the guesser misses. They have the priority `frontier::LOTTERY`. 0 for none.
+    #[serde(default)]
+    pub explore: f64,
 }
 
 // -----------------------------------------------------------------------------
@@ -139,6 +143,7 @@ impl CrawlConfig {
             save_every: Duration::from_secs(60),
             resume: false,
             guesser: None,
+            explore: 0.0,
         }
     }
 }
@@ -447,6 +452,7 @@ async fn crawl(
         max_host_failures: MAX_HOST_FAILURES,
         robots_retry: cfg.robots_retry,
         max_robots_attempts: MAX_ROBOTS_ATTEMPTS,
+        explore: cfg.explore,
     };
     let now = Instant::now();
     // `spent` is the budget used by the page fetches that are over.
@@ -805,6 +811,9 @@ pub(crate) fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
     }
     if cfg.max_rate.is_some_and(|r| !(0.001..=1e6).contains(&r)) {
         return Err("max_rate must be between 0.001 and 1,000,000 fetches a second".into());
+    }
+    if !(0.0..=1.0).contains(&cfg.explore) {
+        return Err("explore must be between 0 and 1".into());
     }
     Ok(())
 }
@@ -1201,6 +1210,7 @@ pub(crate) fn write_report(
         "outage_pause_secs": cfg.outage_pause.as_secs_f64(),
         "save_every_secs": cfg.save_every.as_secs_f64(),
         "guesser": cfg.guesser,
+        "explore": cfg.explore,
         "parse_workers": cores_each(workers),
         "workers": workers,
         "worker": worker,

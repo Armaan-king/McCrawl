@@ -185,6 +185,7 @@ fn help_lists_every_command_and_flag() {
         "--resume",
         "--guesser",
         "--breadth-first",
+        "--explore",
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
@@ -216,7 +217,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         mccrawl(&args)
     };
     // Usage errors: clap's exit code 2.
-    let usage: [&[&str]; 20] = [
+    let usage: [&[&str]; 24] = [
         &[],
         &["--contact", CONTACT, "--budget", "0"],
         &["--contact", CONTACT, "--budget", "-1"],
@@ -233,6 +234,10 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--contact", CONTACT, "--workers", "257"],
         &["--contact", CONTACT, "--save-every-ms", "0"],
         &["--contact", CONTACT, "--save-every-ms", "86400001"],
+        &["--contact", CONTACT, "--explore", "1.01"],
+        &["--contact", CONTACT, "--explore=-0.1"],
+        &["--contact", CONTACT, "--explore", "NaN"],
+        &["--contact", CONTACT, "--explore", "10%"],
         &["--resume", "somewhere"], // it has seeds and an output directory of its own
         &["--contact", CONTACT, "--theme", "neon"],
         &["--contact", CONTACT, "--bogus"],
@@ -250,6 +255,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--contact", CONTACT],
         &["--guesser", "somewhere"],
         &["--breadth-first"],
+        &["--explore", "0.1"],
     ] {
         let o = mccrawl(&[&["crawl", "--resume", s(&d)], setting].concat());
         assert_eq!(o.status.code(), Some(2), "{setting:?}");
@@ -503,7 +509,16 @@ fn crawl_orders_by_the_link_guesser_unless_told_otherwise() {
         assert!(stdout.contains("3 pages"), "{stdout}");
         let report = json(&out.join("report.json"));
         assert_eq!(report["config"]["guesser"], s(&model), "{report}");
+        assert_eq!(report["config"]["explore"], 0.0, "{report}");
     }
+    let (o, out) = crawl("explore", &["--explore", "0.07"]);
+    let stderr = text(&o.stderr);
+    assert!(
+        stderr.contains(" · guesser · 7% random links · out "),
+        "{stderr}"
+    );
+    let report = json(&out.join("report.json"));
+    assert_eq!(report["config"]["explore"], 0.07, "{report}");
     std::fs::remove_dir_all(&d).ok();
 }
 

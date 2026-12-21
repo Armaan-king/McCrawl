@@ -55,7 +55,10 @@ def read(crawl):
     # A page counts at its first fetch: pop leaves nothing for a second one.
     fetches = [(at, site, good.pop(url, False)) for at, site, url in rows]
     config = json.loads((crawl / "report.json").read_text())["config"]
-    return "guesser" if config.get("guesser") else "breadth-first", config, fetches
+    order = "guesser" if config.get("guesser") else "breadth-first"
+    if share := config.get("explore"):
+        order += f" + {share:.0%} random"
+    return order, config, fetches
 
 
 def summary(fetches, trained):
@@ -83,7 +86,7 @@ def main():
     n = min(map(len, fetches))
     if n == 0:
         sys.exit("a crawl without a single fetch can't be compared")
-    differ = [k for k in configs[0] if k not in ("guesser", "parse_workers") and any(c.get(k) != configs[0][k] for c in configs)]
+    differ = [k for k in configs[0] if k not in ("guesser", "explore", "parse_workers") and any(c.get(k) != configs[0][k] for c in configs)]
     if differ:
         print(f"careful, the crawls had different settings: {', '.join(differ)}")
     print(f"the first {n:,} fetches of each crawl; good = the judge's p >= 0.5")

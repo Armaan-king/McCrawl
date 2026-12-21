@@ -1,5 +1,5 @@
 use mccrawl::frontier::{
-    Frontier, FrontierConfig, FrontierStats, HostId, Job, Next, Outcome, UrlEntry,
+    Frontier, FrontierConfig, FrontierStats, HostId, Job, LOTTERY, Next, Outcome, UrlEntry,
 };
 use mccrawl::journal::Journal;
 use mccrawl::robots::RobotsRules;
@@ -29,6 +29,7 @@ fn cfg() -> FrontierConfig {
         max_host_failures: 5,
         robots_retry: s(60),
         max_robots_attempts: 3,
+        explore: 0.0,
     }
 }
 
@@ -142,6 +143,37 @@ fn ready_hosts_are_served_best_priority_first() {
     allow(&mut f, t0);
     assert_eq!(page_url(job(&mut f, t0 + s(1))), "https://b.com/root");
     assert_eq!(page_url(job(&mut f, t0 + s(1))), "https://a.com/deep");
+}
+
+#[test]
+fn a_better_url_moves_a_host_up_while_it_waits_for_a_slot() {
+    let mut t = Instant::now();
+    let mut f = frontier(cfg());
+    for (host, depth) in [("x", 0), ("low", 9), ("mid", 5), ("last", 7)] {
+        f.push(e(&format!("https://{host}.com/"), depth), t);
+    }
+    (0..4).for_each(|_| _ = allow(&mut f, t));
+    t += s(1);
+    // All four are allowed now; one slot was free, so three wait.
+    assert_eq!(page_url(job(&mut f, t)), "https://x.com/");
+    f.push(e("https://low.com/worse", 12), t);
+    f.push(e("https://low.com/good", 4), t);
+    f.push(e("https://low.com/better", 3), t);
+    f.push(e("https://mid.com/worse", 12), t); // doesn't move it down
+    let Job::Page { host: low, entry } = job(&mut f, t) else {
+        panic!()
+    };
+    assert_eq!(entry.url.as_str(), "https://low.com/better");
+    // It is busy, wherever else it stood in line.
+    assert_eq!(page_url(job(&mut f, t)), "https://mid.com/");
+    assert_eq!(page_url(job(&mut f, t)), "https://last.com/");
+    assert!(matches!(f.next(t), Next::Idle));
+    for want in ["good", "", "worse"] {
+        f.complete_page(low, Outcome::Ok { elapsed: ms(0) }, t);
+        assert!(matches!(f.next(t), Next::WaitUntil(u) if u == t + s(1)));
+        t += s(1);
+        assert_eq!(page_url(job(&mut f, t)), format!("https://low.com/{want}"));
+    }
 }
 
 #[test]
@@ -585,6 +617,196 @@ fn child_entries_go_one_level_deeper() {
     };
     let c = UrlEntry::child(url, &deepest, Arc::from("x"));
     assert_eq!(c.depth, u16::MAX); // saturates instead of overflowing
+}
+
+// ---------- links picked at random ----------
+
+fn exploring(share: f64) -> FrontierConfig {
+    FrontierConfig {
+        explore: share,
+        ..cfg()
+    }
+}
+
+/// Fetches the next page, however long that takes.
+fn visit(f: &mut Frontier, t: &mut Instant) -> UrlEntry {
+    loop {
+        match f.next(*t) {
+            Next::Job(Job::Robots { host, .. }) => {
+                f.complete_robots(host, RobotsRules::AllowAll, ms(0), *t)
+            }
+            Next::Job(Job::Page { host, entry }) => {
+                f.complete_page(host, Outcome::Ok { elapsed: ms(0) }, *t);
+                return entry;
+            }
+            Next::WaitUntil(u) => *t = u,
+            next => panic!("{next:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_tenth_of_the_fetches_goes_to_links_picked_at_random() {
+    let mut t = Instant::now();
+    let mut f = frontier(exploring(0.1));
+    f.push(e("https://seed.com/", 0), t);
+    // Every page has 40 new links on hosts of their own, the later ones worth ever less.
+    let (mut picked, mut places, mut worth) = (0, [0; 4], 0);
+    const PAGES: usize = 5000;
+    for page in 0..PAGES {
+        t += s(1); // a picked link's site has its robots.txt fetched first
+        let entry = visit(&mut f, &mut t);
+        if entry.priority == LOTTERY {
+            picked += 1;
+            let host = entry.url.host_str().unwrap();
+            let link: usize = host[1..host.find('-').unwrap()].parse().unwrap();
+            places[link / 10] += 1;
+            worth += usize::from(entry.depth > 50);
+        }
+        for link in 0..40 {
+            let depth = if link % 2 == 0 { 1 } else { 100 };
+            f.push(e(&format!("https://l{link}-{page}.com/"), depth), t);
+        }
+    }
+    let share = picked as f64 / PAGES as f64;
+    assert!((0.09..=0.101).contains(&share), "{share}");
+    // Fair: neither the place on the page nor the priority matters (about 122 and 243 each).
+    assert!(places.iter().all(|p| (85..=160).contains(p)), "{places:?}");
+    assert!((200..=290).contains(&worth), "{worth} of {picked}");
+}
+
+#[test]
+fn nothing_is_picked_at_random_unless_asked() {
+    let mut t = Instant::now();
+    let mut f = frontier(cfg());
+    f.push(e("https://seed.com/", 0), t);
+    visit(&mut f, &mut t);
+    for i in 0..200 {
+        f.push(e(&format!("https://a{i}.com/"), 1), t);
+    }
+    assert_eq!(drain_priorities(&mut f, &mut t), [-1; 200]);
+}
+
+#[test]
+fn seeds_and_redirects_are_not_picked_at_random() {
+    let mut t = Instant::now();
+    let mut f = frontier(exploring(1.0));
+    // Before the first fetch, not even a link.
+    f.push(e("https://seed.com/", 0), t);
+    f.push(e("https://early.com/", 1), t);
+    assert_eq!(visit(&mut f, &mut t).priority, 0);
+    // Now every link would be.
+    let redirect = |u: &str, priority: i32| UrlEntry {
+        priority,
+        redirect_hops: 1,
+        ..e(u, 1)
+    };
+    f.push(redirect("https://moved.com/", -1), t);
+    f.push(e("https://seed2.com/", 0), t);
+    f.push(redirect("https://prize-moved.com/", LOTTERY), t);
+    f.push(e("https://link.com/", 1), t);
+    let mut got: Vec<_> = (0..5)
+        .map(|_| visit(&mut f, &mut t))
+        .map(|e| (e.url.host_str().unwrap().to_owned(), e.priority))
+        .collect();
+    got.sort();
+    let want = [
+        ("early.com", -1),
+        ("link.com", LOTTERY),
+        ("moved.com", -1),
+        ("prize-moved.com", LOTTERY), // as the link that led there
+        ("seed2.com", 0),
+    ];
+    assert_eq!(got, want.map(|(host, p)| (host.to_owned(), p)));
+}
+
+#[test]
+fn a_fetch_given_back_counts_once_toward_the_random_share() {
+    let mut t = Instant::now();
+    let mut f = frontier(exploring(1.0));
+    f.push(e("https://seed.com/", 0), t);
+    visit(&mut f, &mut t);
+    // One fetch, three links picked: two ahead. Fetching one of them makes it one.
+    (0..3).for_each(|i| _ = f.push(e(&format!("https://a{i}.com/"), 1), t));
+    for _ in 0..5 {
+        loop {
+            match f.next(t) {
+                Next::Job(Job::Page { host, .. }) => break f.release(host, t),
+                Next::Job(Job::Robots { host, .. }) => {
+                    f.complete_robots(host, RobotsRules::AllowAll, ms(0), t)
+                }
+                Next::WaitUntil(u) => t = u,
+                next => panic!("{next:?}"),
+            }
+        }
+    }
+    visit(&mut f, &mut t);
+    f.push(e("https://late.com/", 1), t);
+    assert_eq!(drain_priorities(&mut f, &mut t), [LOTTERY, LOTTERY, -1]);
+}
+
+fn drain_priorities(f: &mut Frontier, t: &mut Instant) -> Vec<i32> {
+    let n = f.stats().queued;
+    (0..n).map(|_| visit(f, t).priority).collect()
+}
+
+#[test]
+fn a_restored_frontier_remembers_how_many_links_it_picked() {
+    // Six fetches and four links picked before the save, one of them retried three times and one
+    // redirected: two behind. Either count lost, or a retry or the redirect counted, shows.
+    let path = url_file();
+    let mut t = Instant::now();
+    let mut f = Frontier::new(exploring(1.0), Journal::create(&path).unwrap());
+    f.push(e("https://seed.com/", 0), t);
+    visit(&mut f, &mut t);
+    for i in 0..4 {
+        f.push(e(&format!("https://a{i}.com/"), 1), t);
+    }
+    let first = visit(&mut f, &mut t); // 2 fetches, 4 picked: no more for now
+    let hop = UrlEntry {
+        url: Url::parse("https://moved.com/").unwrap(),
+        redirect_hops: 1,
+        ..first
+    };
+    f.push(hop, t);
+    let retried = visit(&mut f, &mut t);
+    for retries in 1..=3 {
+        f.requeue(
+            UrlEntry {
+                retries,
+                ..retried.clone()
+            },
+            t,
+        );
+    }
+    for _ in 0..3 {
+        assert_eq!(visit(&mut f, &mut t).priority, LOTTERY);
+    }
+    let saved = save(&mut f, t);
+    drop(f);
+    let check = |more: usize| {
+        // Each look at the save needs its own copy of the URL file: restoring goes on writing it.
+        let copy = url_file();
+        std::fs::copy(&path, &copy).unwrap();
+        let mut t = t;
+        let mut f = restore(exploring(1.0), &copy, &saved, s(0), t);
+        visit(&mut f, &mut t); // 7 fetches: 3 behind
+        for i in 0..more {
+            f.push(e(&format!("https://b{i}.com/"), 1), t);
+        }
+        visit(&mut f, &mut t); // 8 fetches
+        f.push(e("https://last.com/", 1), t);
+        std::fs::remove_file(&copy).unwrap();
+        loop {
+            let entry = visit(&mut f, &mut t);
+            if entry.url.host_str() == Some("last.com") {
+                return entry.priority;
+            }
+        }
+    };
+    assert_eq!(check(3), LOTTERY); // 7 picked of 8
+    assert_eq!(check(4), -1); // 8 picked of 8
+    std::fs::remove_file(&path).unwrap();
 }
 
 // ---------- saved and restored ----------
@@ -1101,6 +1323,7 @@ fn simulate(seed: u64) -> FrontierStats {
         max_host_failures: 5,
         robots_retry: s(10),
         max_robots_attempts: 3,
+        explore: 0.2, // links picked at random move their hosts up
     };
     let urls = url_file();
     let mut sim = Sim {

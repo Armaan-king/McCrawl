@@ -20,6 +20,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
+use xxhash_rust::xxh3::xxh3_64_with_seed;
 
 /// robots.txt rules are refetched after this long.
 const ROBOTS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -27,6 +28,10 @@ const ROBOTS_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 /// Backoff multiplier ceiling (2^10).
 const MAX_BACKOFF_FACTOR: u32 = 1024;
+/// The priority of a link picked at random (`FrontierConfig::explore`), its redirects and retries
+/// included. Above every other, so it is fetched soon whatever its site is worth. Nothing else
+/// has it, which marks these pages in `pages.jsonl`.
+pub const LOTTERY: i32 = 1;
 
 pub type HostId = u32;
 
@@ -119,6 +124,8 @@ pub struct FrontierConfig {
     pub max_host_failures: u32,
     pub robots_retry: Duration,
     pub max_robots_attempts: u32,
+    /// The share of page fetches that goes to links picked at random, about; 0 for none.
+    pub explore: f64,
 }
 
 // -----------------------------------------------------------------------------
@@ -184,6 +191,8 @@ struct Host {
     page: Option<Queued>,
     /// In the waiting or ready heap.
     scheduled: bool,
+    /// Its priority in the ready heap, if it is there.
+    ready: Option<i32>,
     failures: u32,
     fetched: u32,
     dead: bool,
@@ -205,6 +214,7 @@ impl Host {
             in_flight: false,
             page: None,
             scheduled: false,
+            ready: None,
             failures: 0,
             fetched: 0,
             dead: false,
@@ -308,12 +318,16 @@ pub struct Frontier {
     hosts: Vec<Host>,
     ids: HashMap<String, HostId>,
     waiting: BinaryHeap<Reverse<(Instant, HostId)>>,
-    // ponytail: priority is a snapshot taken when the host is promoted; a better URL pushed while the
-    // host sits in `ready` doesn't reorder it. Fine for -depth; revisit if SP3 scores swing a lot.
+    /// A host that got a better URL while here is in it twice; only its `Host::ready` counts.
     ready: BinaryHeap<(i32, Reverse<u64>, HostId)>,
     seen: SeenSet,
     seq: u64,
     in_flight: usize,
+    /// Page fetches started, less the ones given back.
+    fetched: u64,
+    /// Links picked at random so far, and the chance of the next new one: see `push`.
+    won: u64,
+    chance: f64,
     /// Only the `dropped_*` counters live here; the rest is computed in `stats()`.
     stats: FrontierStats,
 }
@@ -334,6 +348,9 @@ impl Frontier {
             seen: SeenSet::default(),
             seq: 0,
             in_flight: 0,
+            fetched: 0,
+            won: 0,
+            chance: 0.0,
             stats: FrontierStats::default(),
         }
     }
@@ -378,8 +395,12 @@ impl Frontier {
         let mut ids = HashMap::new();
         let mut seen = SeenSet::default();
         let mut done = HashSet::new();
+        let mut won = 0;
         let queued = |place: Place, entry: UrlEntry| {
             seen.insert(&entry.url);
+            // Once a link: not its retries and redirects.
+            let picked = entry.priority == LOTTERY && entry.retries + entry.redirect_hops == 0;
+            won += u64::from(picked);
             let id = host_id(&mut hosts, &mut ids, &entry.url, now);
             if let Some(id) = id {
                 hosts[id as usize].queue.push(Queued::new(&entry, place));
@@ -392,6 +413,8 @@ impl Frontier {
             hosts,
             ids,
             seen,
+            fetched: saved.hosts.iter().map(|h| u64::from(h.fetched)).sum(),
+            won,
             stats: saved.stats.clone(),
             ..Self::new(cfg, urls)
         };
@@ -425,10 +448,21 @@ impl Frontier {
 
     // -------------------------------------------------------------------------
 
-    /// Queue a newly discovered URL. `false` if it was seen before or has no host.
-    pub fn push(&mut self, entry: UrlEntry, now: Instant) -> bool {
+    /// Queue a newly discovered URL. `false` if it was seen before or has no host. With `explore`,
+    /// a link may be picked at random to be fetched soon, whatever its priority. The chance doesn't
+    /// depend on the link, so these are a fair sample of all links, unlike the ones the crawl
+    /// chooses to fetch.
+    pub fn push(&mut self, mut entry: UrlEntry, now: Instant) -> bool {
         if host_key(&entry.url).is_none() || !self.seen.insert(&entry.url) {
             return false;
+        }
+        // Not a seed, and not a redirect: it stands in for a link that had its chance.
+        if entry.depth > 0 && entry.redirect_hops == 0 {
+            let coin = xxh3_64_with_seed(entry.url.as_str().as_bytes(), self.seen.len() as u64);
+            if (coin as f64 / u64::MAX as f64) < self.chance {
+                entry.priority = LOTTERY;
+                self.won += 1;
+            }
         }
         self.enqueue(entry, now);
         true
@@ -450,15 +484,17 @@ impl Frontier {
                 break;
             }
             self.waiting.pop();
-            let best = self.hosts[id as usize]
-                .queue
-                .peek()
-                .map_or(i32::MIN, |q| q.priority);
+            let h = &mut self.hosts[id as usize];
+            let best = h.queue.peek().map_or(i32::MIN, |q| q.priority);
+            h.ready = Some(best);
             self.seq += 1;
             self.ready.push((best, Reverse(self.seq), id));
         }
         // 2. Serve the most valuable ready host that yields a job.
-        while let Some((_, _, id)) = self.ready.pop() {
+        while let Some((best, _, id)) = self.ready.pop() {
+            if self.hosts[id as usize].ready != Some(best) {
+                continue; // it moved up since, or was served
+            }
             if let Some(job) = self.dispatch(id, now) {
                 self.in_flight += 1;
                 return Next::Job(job);
@@ -537,6 +573,7 @@ impl Frontier {
         h.next_allowed = now + h.delay;
         if let Some(page) = h.page.take() {
             h.fetched -= 1;
+            self.fetched -= 1;
             h.queue.push(page);
         }
         self.schedule(host);
@@ -605,6 +642,11 @@ impl Frontier {
             return;
         }
         h.queue.push(Queued::new(&entry, place));
+        if h.ready.is_some_and(|best| best < entry.priority) {
+            h.ready = Some(entry.priority);
+            self.seq += 1;
+            self.ready.push((entry.priority, Reverse(self.seq), id));
+        }
         self.schedule(id);
     }
 
@@ -615,6 +657,7 @@ impl Frontier {
     fn dispatch(&mut self, id: HostId, now: Instant) -> Option<Job> {
         let h = &mut self.hosts[id as usize];
         h.scheduled = false;
+        h.ready = None;
         if h.dead {
             return None;
         }
@@ -640,6 +683,12 @@ impl Frontier {
             h.in_flight = true;
             h.fetched += 1;
             h.page = Some(q);
+            self.fetched += 1;
+            // What the random picks are behind `explore`, caught up within a few percent more
+            // links. It changes here only, so all links of a page have the same chance: one that
+            // sank with each pick would favor the top of the page.
+            let behind = self.cfg.explore * self.fetched as f64 - self.won as f64;
+            self.chance = 30.0 * behind / self.seen.len() as f64;
             return Some(Job::Page { host: id, entry });
         }
         None

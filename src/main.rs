@@ -64,6 +64,7 @@ struct CrawlArgs {
     #[arg(long, value_name = "DIR", conflicts_with_all = [
         "seeds", "contact", "out", "budget", "concurrency", "per_host_cap", "min_delay_ms",
         "max_rate", "workers", "save_every_ms", "guesser", "breadth_first",
+        "explore",
     ])]
     resume: Option<PathBuf>,
     /// Output directory, which must not hold an earlier crawl [default: ~/mccrawl-data/run-<unix time>]
@@ -96,9 +97,13 @@ struct CrawlArgs {
     /// Link guesser that orders the crawl, best links first (`ml/guesser.py export`) [default: ~/mccrawl-data/guesser]
     #[arg(long, value_name = "DIR")]
     guesser: Option<PathBuf>,
-    /// Fetch links in the order found (by depth) instead of by the guesser; kept to compare the two
+    /// Fetch links in the order found (by depth) instead of by the guesser
     #[arg(long, conflicts_with = "guesser")]
     breadth_first: bool,
+    /// Share of the fetches for links picked at random, from 0 to 1, to train the next guesser on:
+    /// 0.1 is one in ten. They have priority 1 in pages.jsonl
+    #[arg(long, value_name = "SHARE", default_value_t = 0.0, value_parser = share)]
+    explore: f64,
 }
 
 // -----------------------------------------------------------------------------
@@ -108,6 +113,16 @@ fn rate(s: &str) -> Result<f64, String> {
     match s.parse::<f64>() {
         Ok(r) if (0.001..=1e6).contains(&r) => Ok(r),
         _ => Err("expected a number of fetches a second, from 0.001 to 1000000".into()),
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// `--explore`: a share from 0 to 1.
+fn share(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(x) if (0.0..=1.0).contains(&x) => Ok(x),
+        _ => Err("expected a share from 0 to 1, e.g. 0.1".into()),
     }
 }
 
@@ -240,7 +255,8 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
             "guesser"
         } else {
             "breadth-first"
-        });
+        })
+        + &explore_fact(&k, cfg.explore);
     banner(
         &k,
         "crawl",
@@ -316,6 +332,7 @@ fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
         save_every: Duration::from_millis(a.save_every_ms),
         user_agent,
         guesser,
+        explore: a.explore,
         ..CrawlConfig::new(seeds, out)
     })
 }
@@ -328,6 +345,18 @@ fn workers_fact(k: &Paint, workers: usize) -> String {
         return String::new();
     }
     k.label(" · ") + &k.value(&workers.to_string()) + &k.label(" workers")
+}
+
+// -----------------------------------------------------------------------------
+
+/// " · 10% random links", or nothing without `--explore`.
+fn explore_fact(k: &Paint, share: f64) -> String {
+    if share == 0.0 {
+        return String::new();
+    }
+    // Rounded, as 0.07 × 100 is 7.000000000000001.
+    let percent = (share * 1e4).round() / 100.0;
+    k.label(" · ") + &k.value(&format!("{percent}%")) + &k.label(" random links")
 }
 
 // -----------------------------------------------------------------------------
