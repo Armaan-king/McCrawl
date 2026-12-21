@@ -256,6 +256,8 @@ The link guesser scores every link before it is fetched, from its text and its U
 - **The judge also taught the guesser,** so its mistakes count in the guesser's favor. For a tie, about two thirds of the guesser's good pages would have to be misjudged.
 - **The price is variety.** The guesser goes deep into fewer sites, and brings more reference pages.
 
+**Taught again from its own crawls.** A crawl with `--explore 0.1` (one fetch in ten for a link picked at random) cost nothing measurable: 58.1 good pages per 100 fetches against 58.2. The guesser was then trained again on the old crawls plus two of its own (deep pages, and the random picks it would not have chosen). From the new seeds again, 30,000 fetches: **63.8** good pages per 100 fetches instead of 58.0 (19,136 against 17,386), on 1,762 sites instead of 1,569. That crawl ran slower, as the sites, crawled for the third time that day, answered more slowly and more often asked it to wait.
+
 ## Using it
 
 Build once, with `cargo build --release`; the program is `mccrawl`.
