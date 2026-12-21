@@ -4,6 +4,7 @@ downloading it.
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py train   # learn from data/links.jsonl (training sites only), save data/guesser.npz
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py test    # the locked test on the test sites: runs once, then shows the saved result
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py compare   # the words alone vs adding a text encoder, on training sites
+    HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py export    # write the saved model for the crawler to ~/mccrawl-data/guesser
 
 What it sees, per link (a row of data/links.jsonl, made by ml/links.py):
 - the words of the link text ("a:", or "a:" alone if it has none), and of the target URL's site name
@@ -30,6 +31,10 @@ data/guesser_test.json, and refuses to run again. It was run on 2026-12-21 on th
 alone, with and without the linking page's score), so the chosen model has no locked test of its own:
 its evidence is the check below and the live crawls.
 
+`export` writes what the crawler (src/guesser.rs) reads: model.bin (the weights and potion's vectors, laid out
+as that file says), potion's tokenizer.json, and parity.jsonl: 2,000 training links with this file's score, which
+`cargo test --release --test guesser -- --ignored` compares with the crawler's.
+
 `compare` (an experiment, training sites only): does a pre-trained text encoder add to the words? Each
 link's text and its URL's words ("blog example com posts why fsync") become vectors, from potion-base-8M
 (static: the average of its word pieces' vectors) or all-MiniLM-L6-v2 (a 6-layer transformer, averaged
@@ -38,8 +43,11 @@ them, alone or added to the words' logistic regression, all without the linking 
 version for the crawler). Scored like `train`'s check, for 3 different splits of the sites into folds.
 """
 import json
+import os
 import random
 import re
+import shutil
+import struct
 import sys
 from collections import Counter
 from datetime import date
@@ -366,6 +374,44 @@ def score(m, F, E):
     return 1 / (1 + np.exp(-s))
 
 
+def export(m=None, out=Path.home() / "mccrawl-data" / "guesser", parity=2000):
+    """The saved model (or `m`) for the crawler, in `out`: model.bin, tokenizer.json, parity.jsonl."""
+    from huggingface_hub import hf_hub_download
+    from safetensors.numpy import load_file
+    from tokenizers import Tokenizer
+    if m is None:
+        if not GUESSER.exists():
+            sys.exit(f"no {GUESSER}: run `train` first")
+        m = dict(np.load(GUESSER))
+        if "W1" not in m or not same_settings(m):   # the earlier words-only files have no W1
+            sys.exit(f"{GUESSER} was made with other settings: run `train` again")
+    repo, rev = POTION
+    tokenizer = hf_hub_download(repo, "tokenizer.json", revision=rev)
+    table = load_file(hf_hub_download(repo, "model.safetensors", revision=rev))["embeddings"]
+    W1 = np.asarray(m["W1"], "<f4")
+    hidden, width = W1.shape
+    if (width, len(m["w"])) != (2 * table.shape[1], BUCKETS + 2) or len(table) != Tokenizer.from_file(tokenizer).get_vocab_size():
+        sys.exit("the model, potion's vectors and its tokenizer don't fit together")
+    rows = [json.loads(line) for line in LINKS.open()]
+    rows = [rows[i] for i in sides(rows, set(TEST_SITES.read_text().split()))[0]]
+    rows = [rows[i] for i in sorted(random.Random(0).sample(range(len(rows)), min(parity, len(rows))))]
+    ps = score(m, *inputs(rows))   # before anything is written
+    out.mkdir(parents=True, exist_ok=True)
+    head = b"MCGUESS1" + struct.pack("<5I2f", BUCKETS, MAX_DEPTH, table.shape[1], len(table), hidden, float(m["b"]), float(m["b2"]))
+    with open(out / "model.bin.part", "wb") as f:
+        f.write(head)
+        for a in (m["w"], W1, m["b1"], m["W2"], table):
+            f.write(np.ascontiguousarray(a, "<f4").tobytes())
+    os.replace(out / "model.bin.part", out / "model.bin")   # never a half-written model
+    shutil.copyfile(tokenizer, out / "tokenizer.json")
+    with open(out / "parity.jsonl", "w") as f:
+        for r, p in zip(rows, ps):
+            f.write(json.dumps({k: r[k] for k in ("src", "dst", "anchor", "nofollow")} | {"p": float(p)}) + "\n")
+    size = (out / "model.bin").stat().st_size
+    print(f"wrote model.bin ({size / 1e6:.0f} MB), tokenizer.json and parity.jsonl ({len(rows):,} links) to {out}")
+    print("check the crawler scores them the same: cargo test --release --test guesser -- --ignored")
+
+
 def compare(seeds=(0, 1, 2)):
     if not TEST_SITES.exists():
         sys.exit(f"no {TEST_SITES}: run `train` first")
@@ -388,7 +434,7 @@ def compare(seeds=(0, 1, 2)):
 
 
 if __name__ == "__main__":
-    commands = {"train": train, "test": test, "compare": compare}
+    commands = {"train": train, "test": test, "compare": compare, "export": export}
     if len(sys.argv) != 2 or sys.argv[1] not in commands:
         sys.exit(__doc__)
     commands[sys.argv[1]]()
