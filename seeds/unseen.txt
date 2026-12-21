@@ -1,0 +1,113 @@
+# Seeds for the fair half of step 8 (the link guesser against breadth-first): technical sites the
+# guesser never trained on. No page or link source on any of these domains, subdomains included, is in
+# data/pages.jsonl or data/links.jsonl (checked 2026-12-22). Same 8 groups as technical.txt.
+# One URL per line; lines starting with # are comments.
+
+# Language and platform docs
+https://crystal-lang.org/reference/
+https://gleam.run/documentation/
+https://www.ponylang.io/learn/
+https://odin-lang.org/docs/
+https://vlang.io/
+https://cmake.org/cmake/help/latest/
+https://r4ds.hadley.nz/
+https://sbcl.org/manual/
+https://gigamonkeys.com/book/
+https://lisp-lang.org/
+
+# Systems, operating systems and networking
+https://ops.tips/
+https://www.potaroo.net/
+https://www.ipspace.net/Main_Page
+https://tldp.org/
+https://www.linuxfromscratch.org/lfs/view/stable/
+https://landley.net/
+https://www.gingerbill.org/article/
+
+# Databases and storage
+https://www.crunchydata.com/blog
+https://www.pgmustard.com/docs
+https://momjian.us/main/presentations/
+https://philipotoole.com/
+https://rqlite.io/docs/
+https://www.sqlskills.com/blogs/paul/
+https://www.brentozar.com/blog/
+
+# Distributed systems and infrastructure
+https://www.rabbitmq.com/docs
+https://microservices.io/
+https://learnkube.com/blog
+https://labs.iximiuz.com/
+https://ahmet.im/blog/
+https://timilearning.com/
+https://distributed-computing-musings.com/
+https://sookocheff.com/
+https://architecturenotes.co/
+https://www.gremlin.com/blog/
+
+# Company engineering blogs
+https://engineering.zalando.com/
+https://linear.app/blog
+https://vercel.com/blog
+https://developer.squareup.com/blog/
+https://blog.booking.com/
+https://engineering.mercari.com/en/blog/
+https://www.twilio.com/en-us/blog/developers
+https://monzo.com/blog/technology
+https://www.canva.dev/blog/engineering/
+https://buildkite.com/resources/blog/
+
+# Individual experts
+https://www.righto.com/
+http://antirez.com/
+https://thume.ca/
+https://www.redblobgames.com/
+https://gafferongames.com/
+https://fabiensanglard.net/
+https://michael.stapelberg.ch/posts/
+https://ericlippert.com/
+https://tomasp.net/blog/
+http://www.os2museum.com/wp/
+https://www.parsonsmatt.org/
+https://blog.jle.im/
+https://mbuffett.com/
+https://maskray.me/blog/
+https://aras-p.info/blog/
+https://probablydance.com/
+https://www.moderndescartes.com/
+https://stopa.io/
+https://eieio.games/
+https://www.snellman.net/blog/
+https://surma.dev/
+https://nedbatchelder.com/
+https://treyhunner.com/
+https://sobolevn.me/
+https://snarky.ca/
+https://hynek.me/articles/
+
+# Machine learning
+https://blog.eleuther.ai/
+https://francisbach.com/
+https://matplotlib.org/stable/
+https://brandonrohrer.com/
+https://sander.ai/
+https://finbarr.ca/
+
+# Web and security
+https://react.dev/learn
+https://angular.dev/overview
+https://www.quirksmode.org/
+https://csswizardry.com/
+https://www.stefanjudis.com/
+https://lcamtuf.coredump.cx/
+https://blog.quarkslab.com/
+https://www.nccgroup.com/research/
+https://www.withsecure.com/en/resources-hub/w-labs/
+https://blog.doyensec.com/
+https://loup-vaillant.fr/articles/
+https://toc.cryptobook.us/
+https://pwn.college/
+https://samcurry.net/
+https://www.slcyber.io/assetnote
+https://www.troyhunt.com/
+https://paragonie.com/blog

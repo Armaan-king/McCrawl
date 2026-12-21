@@ -3,6 +3,7 @@
     HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py train   # learn from the rated pages, save data/judge.npz
     HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py test    # the locked test: runs once, then shows the saved result
     HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py score   # every scored page -> data/judge_scores.jsonl, {url, p}
+    HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py score PAGES OUT   # the same for another crawl's pages (ml/score.py's output)
 
 How it works. The FineWeb-Edu encoder, frozen, reads the page's main text in chunks of 510 tokens, the
 first 4 chunks at most. Each chunk gives a summary of 768 numbers (the last layer's [CLS] vector, scaled
@@ -163,29 +164,30 @@ def test():
     print(f"saved {RESULT}; this test will not run again")
 
 
-def score():
+def score(pages=PAGES, out=SCORES):
     """The judge's chance of good for every page that has text to judge (skipped pages get no line)."""
     if not JUDGE.exists():
         sys.exit(f"no {JUDGE}: run `train` first")
     j = np.load(JUDGE)
     urls, texts = [], []
-    for line in PAGES.open():
+    for line in Path(pages).open():
         row = json.loads(line)
         if not row["skip"]:
             urls.append(row["url"])
             texts.append(row["text"])
     if not urls:
-        sys.exit(f"no page with text to judge in {PAGES}")
+        sys.exit(f"no page with text to judge in {pages}")
     print(f"scoring {len(urls):,} pages")
     p = predict((j["mu"], j["sd"], j["w"]), features(texts))
-    with SCORES.open("w") as f:
+    with Path(out).open("w") as f:
         for u, q in zip(urls, p):
             f.write(json.dumps({"url": u, "p": round(float(q), 4)}) + "\n")
-    print(f"{(p >= 0.5).mean():.0%} judged good (p >= 0.5); saved {SCORES}")
+    print(f"{(p >= 0.5).mean():.0%} judged good (p >= 0.5); saved {out}")
 
 
 if __name__ == "__main__":
     commands = {"train": train, "test": test, "score": score}
-    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+    name, *paths = sys.argv[1:] or [""]
+    if name not in commands or len(paths) not in ((0, 2) if name == "score" else (0,)):
         sys.exit(__doc__)
-    commands[sys.argv[1]]()
+    commands[name](*paths)
