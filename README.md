@@ -240,6 +240,22 @@ What it shows:
 
 Not measured: memory on a real crawl in one process, with the to-do list on disk.
 
+### Choosing good links first
+
+The link guesser scores every link before it is fetched, from its text and its URL, and the likeliest to lead to a good page go first. Without it, links go in the order they were found (breadth-first). Four real crawls of 30,000 fetches, one after another on the same home connection, native Linux: two from the 163 seeds, whose sites the guesser partly learned from, and two from 93 seeds on sites it had never seen.
+
+| | Known seeds, breadth-first | Known seeds, guesser | New seeds, breadth-first | New seeds, guesser |
+|---|---:|---:|---:|---:|
+| Good pages per 100 fetches | 21.2 | **58.2** | 18.1 | **58.0** |
+| Good pages | 6,368 | 17,482 | 5,443 | 17,386 |
+| Good pages a minute | 522 | 2,207 | 735 | 2,264 |
+| Good per 100 fetches, only sites it never trained on | 11.9 | 54.0 | 18.6 | 57.1 |
+| Sites with a good page | 1,696 | 1,585 | 2,577 | 1,569 |
+
+- **Good** means that the judge, a model trained on hand-rated pages, says so. On 100 pages it had never seen, 94% of the pages it called good were good to the person who rated them.
+- **The judge also taught the guesser,** so its mistakes count in the guesser's favor. For a tie, about two thirds of the guesser's good pages would have to be misjudged.
+- **The price is variety.** The guesser goes deep into fewer sites, and brings more reference pages.
+
 ## Using it
 
 Build once, with `cargo build --release`; the program is `mccrawl`.
@@ -252,6 +268,10 @@ mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://examp
 
 # The same without a guesser: links in the order they were found (breadth-first)
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --breadth-first
+
+# One fetch in ten goes to a link picked at random, whatever the guesser thinks of it: pages to train
+# the next guesser on. They have "priority": 1 in pages.jsonl
+mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --explore 0.1
 
 # The same, opening at most 60 new connections a second (for a router that struggles)
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --max-rate 60
