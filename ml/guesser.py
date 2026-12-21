@@ -1,8 +1,8 @@
 """The link guesser: the chance that a link leads to a good page, from what the crawler sees before
 downloading it.
 
-    .venv/bin/python ml/guesser.py train   # learn from data/links.jsonl (training sites only), save data/guesser.npz
-    .venv/bin/python ml/guesser.py test    # the locked test on the test sites: runs once, then shows the saved result
+    HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py train   # learn from data/links.jsonl (training sites only), save data/guesser.npz
+    HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py test    # the locked test on the test sites: runs once, then shows the saved result
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py compare   # the words alone vs adding a text encoder, on training sites
 
 What it sees, per link (a row of data/links.jsonl, made by ml/links.py):
@@ -14,16 +14,21 @@ What it sees, per link (a row of data/links.jsonl, made by ml/links.py):
 A word is a run of ASCII letters and digits, lowercased. Each "kind:word" goes to one of BUCKETS slots,
 FNV-1a (64-bit, of its UTF-8 bytes) modulo BUCKETS: no word list, so the crawler can do the same in Rust.
 
-The model: logistic regression, trained with binary cross-entropy against the judge's p of the target
-page (0 for a skipped page). Each target page counts once in all: its links share a weight of 1, so the
-menus repeated on every page of a big site don't swamp the rest. Good means p >= 0.5.
+The model (chosen 2026-12-21 with `compare`): a logistic regression on the words, plus a network with one
+hidden layer on potion-base-8M vectors of the link text and of the URL's words (see `compare`), trained
+together with binary cross-entropy against the judge's p of the target page (0 for a skipped page),
+without the linking page's score, so the crawler needs no judge. Each target page counts once in all:
+its links share a weight of 1, so the menus repeated on every page of a big site don't swamp the rest.
+Good means p >= 0.5.
 
 Test sites, kept for step 6: whole sites (hosts) sorted, shuffled with random.Random(2028) and taken in
 turn until they hold 20% of the target pages. They are written once to data/guesser_test_sites.txt and
 read from there afterwards, so a rebuilt link table can't move them. A link is a test link if both its
 pages are on test sites, a training link if neither is; links between the two are not used. Training
 stops if a training link touches a test site. `test` scores the test links once, writes
-data/guesser_test.json, and refuses to run again.
+data/guesser_test.json, and refuses to run again. It was run on 2026-12-21 on the earlier model (the words
+alone, with and without the linking page's score), so the chosen model has no locked test of its own:
+its evidence is the check below and the live crawls.
 
 `compare` (an experiment, training sites only): does a pre-trained text encoder add to the words? Each
 link's text and its URL's words ("blog example com posts why fsync") become vectors, from potion-base-8M
@@ -124,33 +129,6 @@ def weights(rows):
     return np.array([1 / n[r["dst"]] for r in rows])
 
 
-def fit(F, y, wt):
-    """Logistic regression (w, b): full-batch Adam on the weighted cross-entropy, L2 on w but not b."""
-    idx, val, row = F
-    dev = "cuda" if torch.cuda.is_available() else "cpu"
-    I, V = torch.as_tensor(idx, device=dev), torch.as_tensor(val, device=dev)
-    off = torch.as_tensor(np.r_[0, np.cumsum(np.bincount(row, minlength=len(y)))[:-1]], device=dev)
-    Y = torch.as_tensor(y, dtype=torch.float32, device=dev)
-    W = torch.as_tensor(wt / wt.sum(), dtype=torch.float32, device=dev)
-    w = torch.zeros(BUCKETS + 2, device=dev, requires_grad=True)
-    b = torch.zeros((), device=dev, requires_grad=True)
-    opt = torch.optim.Adam([w, b], lr=RATE)
-    for _ in range(STEPS):
-        opt.zero_grad()
-        s = torch.nn.functional.embedding_bag(I, w[:, None], off, mode="sum", per_sample_weights=V)[:, 0] + b
-        loss = (W * torch.nn.functional.binary_cross_entropy_with_logits(s, Y, reduction="none")).sum()
-        (loss + L2 * (w * w).sum()).backward()
-        opt.step()
-    return w.detach().cpu().numpy(), b.item()
-
-
-def predict(model, F, n):
-    """The chance of a good target page for each of the n rows."""
-    w, b = model
-    idx, val, row = F
-    return 1 / (1 + np.exp(-(b + np.bincount(row, weights=w[idx] * val, minlength=n))))
-
-
 def auc(good, s, wt):
     """Weighted AUC: the chance that a good row outscores a row that isn't, rows drawn by weight; ties half."""
     order = np.argsort(s, kind="stable")
@@ -198,26 +176,31 @@ def sides(rows, held):
     return out, inside
 
 
-def check(rows, F, y, seed=0):
-    """5 folds of whole training sites, each fold's links scored by a model trained without its sites.
-    {with src_p: (AUC, top share), without: ...} and the share of good target pages."""
+def check(rows, F, E, y, seed=0):
+    """5 folds of whole training sites, each fold's links scored by a model trained without its sites:
+    (AUC, share good among the top TOP, share of good target pages). F (words) or E (vectors) may be None."""
     hosts = sorted({host(r["dst"]) for r in rows})
     random.Random(seed).shuffle(hosts)
     fold = {h: k % 5 for k, h in enumerate(hosts)}
-    scored, pred = [], {True: [], False: []}
+    scored, pred = [], []
     for k in range(5):
-        tr, te = sides(rows, {h for h, f in fold.items() if f == k})
-        tr, te = np.array(tr), np.array(te)
-        Ftr, Fte = take(F, tr), take(F, te)
-        for src in (True, False):
-            pick = (lambda f: f) if src else without_src
-            model = fit(pick(Ftr), y[tr], weights([rows[i] for i in tr]))
-            pred[src].append(predict(model, pick(Fte), len(te)))
+        tr, te = (np.array(a) for a in sides(rows, {h for h, f in fold.items() if f == k}))
+        part = lambda ix: (None if F is None else take(F, ix), None if E is None else E[ix])
+        pred.append(score(fit_net(*part(tr), y[tr], weights([rows[i] for i in tr])), *part(te)))
         scored.append(te)
-    te = np.concatenate(scored)
+    te, p = np.concatenate(scored), np.concatenate(pred)
     wt, good = weights([rows[i] for i in te]), y[te] >= 0.5
-    result = {src: (auc(good, np.concatenate(p), wt), top_share(good, np.concatenate(p), wt)) for src, p in pred.items()}
-    return result, float((wt * good).sum() / wt.sum())
+    return auc(good, p, wt), top_share(good, p, wt), float((wt * good).sum() / wt.sum())
+
+
+def inputs(rows):
+    """The chosen model's inputs: the words without the linking page's score, and the potion vectors."""
+    return without_src(features(rows)), link_vectors(rows, potion)
+
+
+def same_settings(m):
+    return (int(m["buckets"]), int(m["max_depth"]), str(m["hash"]), str(m["encoder"]), str(m["revision"]), int(m["hidden"])) \
+        == (BUCKETS, MAX_DEPTH, "fnv1a-64", *POTION, HIDDEN)
 
 
 def train():
@@ -233,45 +216,39 @@ def train():
     y = np.array([r["dst_p"] for r in rows], np.float32)
     print(f"training: {len(rows):,} links to {len({r['dst'] for r in rows}):,} pages on "
           f"{len({host(r['dst']) for r in rows}):,} sites")
-    F = features(rows)
-    result, base = check(rows, F, y)
+    F, E = inputs(rows)
+    a, top, base = check(rows, F, E, y)
     print(f"check, 5 folds of whole training sites, each target page counted once ({base:.1%} of them good):")
-    for src, name in ((True, "with the linking page's score"), (False, "without it")):
-        print(f"  {name:<30} AUC {result[src][0]:.3f}, good among its top {TOP:.0%} of links: {result[src][1]:.1%}")
-    wt = weights(rows)
-    w, b = fit(F, y, wt)
-    w0, b0 = fit(without_src(F), y, wt)
-    np.savez(GUESSER, w=w.astype(np.float32), b=b, w_nosrc=w0.astype(np.float32), b_nosrc=b0,
-             buckets=BUCKETS, max_depth=MAX_DEPTH, hash="fnv1a-64")
+    print(f"  words + potion: AUC {a:.3f}, good among its top {TOP:.0%} of links: {top:.1%} (expected about 0.82 and 76-77%)")
+    m = fit_net(F, E, y, weights(rows))
+    np.savez(GUESSER, **{k: np.asarray(v, np.float32) for k, v in m.items()}, buckets=BUCKETS, max_depth=MAX_DEPTH,
+             hash="fnv1a-64", encoder=POTION[0], revision=POTION[1], hidden=HIDDEN)
     print(f"saved {GUESSER}")
 
 
 def test():
-    """The locked test, once: both saved versions on the links between test sites."""
+    """The locked test, once: the saved model on the links between test sites."""
     if RESULT.exists():
         sys.exit(f"the locked test has been run already (it runs once). Its result, {RESULT}:\n{RESULT.read_text()}")
     if not GUESSER.exists() or not TEST_SITES.exists():
         sys.exit(f"no {GUESSER} or {TEST_SITES}: run `train` first")
-    z = np.load(GUESSER)
-    if (int(z["buckets"]), int(z["max_depth"]), str(z["hash"])) != (BUCKETS, MAX_DEPTH, "fnv1a-64"):
-        sys.exit(f"{GUESSER} was made with other feature settings: run `train` again")
+    m = dict(np.load(GUESSER))
+    if not same_settings(m):
+        sys.exit(f"{GUESSER} was made with other settings: run `train` again")
     rows = [json.loads(line) for line in LINKS.open()]
     held = set(TEST_SITES.read_text().split())
     rows = [rows[i] for i in sides(rows, held)[1]]
     if not rows:
         sys.exit(f"no link in {LINKS} has both pages on a test site")
-    F, wt = features(rows), weights(rows)
-    good = np.array([r["dst_p"] >= 0.5 for r in rows])
+    wt, good = weights(rows), np.array([r["dst_p"] >= 0.5 for r in rows])
+    p = score(m, *inputs(rows))
     result = {"date": str(date.today()), "links": len(rows), "pages": len({r["dst"] for r in rows}),
-              "sites": len({host(r["dst"]) for r in rows}), "good": round(float((wt * good).sum() / wt.sum()), 3)}
-    for name, model, f in (("with_src", (z["w"], float(z["b"])), F), ("without_src", (z["w_nosrc"], float(z["b_nosrc"])), without_src(F))):
-        p = predict(model, f, len(rows))
-        result[name] = {"auc": round(auc(good, p, wt), 3), "top": round(top_share(good, p, wt), 3)}
+              "sites": len({host(r["dst"]) for r in rows}), "good": round(float((wt * good).sum() / wt.sum()), 3),
+              "auc": round(auc(good, p, wt), 3), "top": round(top_share(good, p, wt), 3)}
     RESULT.write_text(json.dumps(result, indent=1) + "\n")
     print(f"locked test, {result['links']:,} links to {result['pages']:,} pages on {result['sites']:,} sites, "
           f"each page counted once ({result['good']:.1%} of them good):")
-    for name, label in (("with_src", "with the linking page's score"), ("without_src", "without it")):
-        print(f"  {label:<30} AUC {result[name]['auc']:.3f}, good among its top {TOP:.0%} of links: {result[name]['top']:.1%}")
+    print(f"  AUC {result['auc']:.3f}, good among its top {TOP:.0%} of links: {result['top']:.1%}")
     print(f"saved {RESULT}; this test will not run again")
 
 
@@ -331,7 +308,8 @@ def link_vectors(rows, encode):
 
 def fit_net(F, E, y, wt):
     """Logistic regression on the words F (or None) plus a one-hidden-layer network on the vectors E
-    (or None), trained together like `fit`. Returns a function giving the chance of good for (F, E)."""
+    (or None), trained together: full-batch Adam on the weighted cross-entropy, L2 on the weights but not
+    the biases. Returns the weights as numpy: w, b, and with vectors W1, b1, W2, b2."""
     torch.manual_seed(0)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     b = torch.zeros((), device=dev, requires_grad=True)
@@ -348,7 +326,7 @@ def fit_net(F, E, y, wt):
             F = tuple(torch.as_tensor(a, device=dev) for a in (idx, val, off))
         return n, F, None if E is None else torch.as_tensor(E, device=dev)
 
-    def score(x):
+    def forward(x):
         n, F, E = x
         s = b.expand(n)
         if F is not None:
@@ -363,15 +341,29 @@ def fit_net(F, E, y, wt):
     x = prep(F, E)
     for _ in range(STEPS):
         opt.zero_grad()
-        loss = (W * torch.nn.functional.binary_cross_entropy_with_logits(score(x), Y, reduction="none")).sum()
+        loss = (W * torch.nn.functional.binary_cross_entropy_with_logits(forward(x), Y, reduction="none")).sum()
         penalty = L2 * (w * w).sum() + NET_L2 * sum((p * p).sum() for n, p in net.named_parameters() if n.endswith("weight"))
         (loss + penalty).backward()
         opt.step()
 
-    def predict(F, E):
-        with torch.no_grad():
-            return torch.sigmoid(score(prep(F, E))).cpu().numpy()
-    return predict
+    m = {"w": w.detach().cpu().numpy(), "b": b.item()}
+    if E is not None:
+        m.update(W1=net[0].weight.detach().cpu().numpy(), b1=net[0].bias.detach().cpu().numpy(),
+                 W2=net[2].weight.detach().cpu().numpy()[0], b2=net[2].bias.item())
+    return m
+
+
+def score(m, F, E):
+    """The chance of a good target page for each row, from fit_net's weights, in numpy as the crawler
+    will compute it: b + the words' weights + W2 . relu(W1 E + b1) + b2."""
+    n = len(E) if E is not None else int(F[2][-1]) + 1
+    s = np.full(n, float(m["b"]))
+    if F is not None:
+        idx, val, row = F
+        s += np.bincount(row, weights=m["w"][idx] * val, minlength=n)
+    if E is not None:
+        s += np.maximum(E @ m["W1"].T + m["b1"], 0) @ m["W2"] + float(m["b2"])
+    return 1 / (1 + np.exp(-s))
 
 
 def compare(seeds=(0, 1, 2)):
@@ -386,32 +378,13 @@ def compare(seeds=(0, 1, 2)):
     F = without_src(features(rows))
     print(f"{len(rows):,} training links; encoding their texts ...")
     vectors = {"potion": link_vectors(rows, potion), "MiniLM": link_vectors(rows, minilm)}
-    setups = [("words (the current guesser)", True, None), ("potion alone", False, "potion"),
+    setups = [("words alone (the earlier guesser)", True, None), ("potion alone", False, "potion"),
               ("words + potion", True, "potion"), ("MiniLM alone", False, "MiniLM"), ("words + MiniLM", True, "MiniLM")]
-    results = {name: [] for name, _, _ in setups}
-    for seed in seeds:
-        hosts = sorted({host(r["dst"]) for r in rows})
-        random.Random(seed).shuffle(hosts)
-        fold = {h: k % 5 for k, h in enumerate(hosts)}
-        scored, pred = [], {name: [] for name in results}
-        for k in range(5):
-            tr, te = (np.array(a) for a in sides(rows, {h for h, f in fold.items() if f == k}))
-            Ftr, Fte, wt = take(F, tr), take(F, te), weights([rows[i] for i in tr])
-            for name, use_words, enc in setups:
-                E = vectors[enc] if enc else None
-                model = fit_net(Ftr if use_words else None, E[tr] if enc else None, y[tr], wt)
-                pred[name].append(model(Fte if use_words else None, E[te] if enc else None))
-            scored.append(te)
-        te = np.concatenate(scored)
-        wt, good = weights([rows[i] for i in te]), y[te] >= 0.5
-        for name, p in pred.items():
-            results[name].append((auc(good, np.concatenate(p), wt), top_share(good, np.concatenate(p), wt)))
-        print(f"  split {seed + 1} of {len(seeds)} done", flush=True)
     print(f"5 folds of whole training sites, without the linking page's score, {len(seeds)} splits (mean, lowest-highest):")
-    for name, r in results.items():
-        a, t = np.array(r).T
+    for name, use_words, enc in setups:
+        a, t = np.array([check(rows, F if use_words else None, vectors[enc] if enc else None, y, seed)[:2] for seed in seeds]).T
         print(f"  {name:<28} AUC {a.mean():.3f} ({a.min():.3f}-{a.max():.3f}), "
-              f"good among its top {TOP:.0%}: {t.mean():.1%} ({t.min():.1%}-{t.max():.1%})")
+              f"good among its top {TOP:.0%}: {t.mean():.1%} ({t.min():.1%}-{t.max():.1%})", flush=True)
 
 
 if __name__ == "__main__":
