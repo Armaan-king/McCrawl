@@ -8,6 +8,7 @@ pub mod journal;
 pub mod metrics;
 pub mod mockweb;
 pub mod parse;
+pub mod render;
 pub mod robots;
 pub mod shard;
 pub mod store;
