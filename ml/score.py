@@ -54,10 +54,20 @@ def saved_pages(crawls):
                             yield row, rec.content_stream().read()
 
 
+def extract(html):
+    """The page's main text, "" if it has none."""
+    try:
+        return trafilatura.extract(html, include_comments=False) or ""
+    except ValueError:
+        # RFC 1866, on HTML, shows the code "&#12;" as text. trafilatura turns that into the character, a
+        # form feed, which lxml refuses. Break such codes up; only here, so other pages read as before.
+        return trafilatura.extract(html.replace(b"&amp;#", b"&amp; #"), include_comments=False) or ""
+
+
 def main_text(page):
     """The page's row, with its main text and what that tells."""
     row, html = page
-    text = "" if html is None else trafilatura.extract(html, include_comments=False) or ""
+    text = "" if html is None else extract(html)
     words = len(text.split())
     lang = py3langid.classify(text)[0] if words >= MIN_WORDS else None
     skip = "copy" if html is None else "short" if words < MIN_WORDS else "language" if lang != "en" else None
