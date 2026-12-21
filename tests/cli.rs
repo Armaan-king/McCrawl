@@ -4,6 +4,8 @@
 //! Linux only: the tests send signals and read `/proc`.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use axum::{
     Router,
     http::{HeaderMap, StatusCode, Uri},
@@ -181,6 +183,8 @@ fn help_lists_every_command_and_flag() {
         "--workers",
         "--save-every-ms",
         "--resume",
+        "--guesser",
+        "--breadth-first",
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
@@ -200,12 +204,19 @@ fn crawl_refuses_bad_input_before_creating_anything() {
     std::fs::write(&seeds, "http://127.0.0.1:9/\n").unwrap();
     let out = d.join("out");
     let crawl = |extra: &[&str]| {
-        let mut args = vec!["crawl", "--seeds", s(&seeds), "--out", s(&out)];
+        let mut args = vec![
+            "crawl",
+            "--seeds",
+            s(&seeds),
+            "--out",
+            s(&out),
+            "--breadth-first",
+        ];
         args.extend(extra);
         mccrawl(&args)
     };
     // Usage errors: clap's exit code 2.
-    let usage: [&[&str]; 19] = [
+    let usage: [&[&str]; 20] = [
         &[],
         &["--contact", CONTACT, "--budget", "0"],
         &["--contact", CONTACT, "--budget", "-1"],
@@ -225,6 +236,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--resume", "somewhere"], // it has seeds and an output directory of its own
         &["--contact", CONTACT, "--theme", "neon"],
         &["--contact", CONTACT, "--bogus"],
+        &["--contact", CONTACT, "--guesser", "somewhere"], // and --breadth-first
     ];
     for extra in usage {
         let o = crawl(extra);
@@ -233,11 +245,13 @@ fn crawl_refuses_bad_input_before_creating_anything() {
     }
     assert!(text(&crawl(&[]).stderr).contains("--contact"));
     for setting in [
-        ["--budget", "5"],
-        ["--workers", "2"],
-        ["--contact", CONTACT],
+        &["--budget", "5"][..],
+        &["--workers", "2"],
+        &["--contact", CONTACT],
+        &["--guesser", "somewhere"],
+        &["--breadth-first"],
     ] {
-        let o = mccrawl(&["crawl", "--resume", s(&d), setting[0], setting[1]]);
+        let o = mccrawl(&[&["crawl", "--resume", s(&d)], setting].concat());
         assert_eq!(o.status.code(), Some(2), "{setting:?}");
     }
     let o = mccrawl(&["crawl", "--resume", s(&d), "--theme", "mocha"]);
@@ -319,6 +333,7 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
         "9",
         "--max-rate",
         "1000",
+        "--breadth-first",
     ];
     let o = mccrawl(&args);
     let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
@@ -328,7 +343,7 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
         "{stderr}"
     );
     let banner = format!(
-        "McCrawl {} · crawl · 1 seed · budget 100 · 7 slots · out ",
+        "McCrawl {} · crawl · 1 seed · budget 100 · 7 slots · breadth-first · out ",
         env!("CARGO_PKG_VERSION")
     );
     assert!(stderr.contains(&banner), "{stderr}");
@@ -366,6 +381,7 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
     );
     assert_eq!(config["min_delay_secs"], 0.0);
     assert_eq!(config["max_rate"], 1000.0);
+    assert_eq!(config["guesser"], Value::Null);
     let rows = std::fs::read_to_string(out.join("pages.jsonl")).unwrap();
     assert_eq!(rows.lines().count(), 3);
 
@@ -377,7 +393,10 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
     let o = mccrawl(&args2);
     let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
     assert!(o.status.success(), "{stderr}");
-    assert!(stderr.contains(" · 7 slots · 2 workers · out "), "{stderr}");
+    assert!(
+        stderr.contains(" · 7 slots · 2 workers · breadth-first · out "),
+        "{stderr}"
+    );
     for want in [
         "✓ done",
         "3 pages",
@@ -393,7 +412,10 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
 
     // Without --out: a new run directory under $HOME/mccrawl-data, shown with `~`.
     let home = d.join("home");
-    let o = command(&args[..5]).env("HOME", &home).output().unwrap();
+    let o = command(&[&args[..5], &["--breadth-first"]].concat())
+        .env("HOME", &home)
+        .output()
+        .unwrap();
     assert!(o.status.success(), "{}", text(&o.stderr));
     assert!(
         text(&o.stdout).contains("out     ~/mccrawl-data/run-"),
@@ -416,6 +438,76 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
 }
 
 #[test]
+fn crawl_orders_by_the_link_guesser_unless_told_otherwise() {
+    let (addr, _) = site();
+    let d = dir("guesser");
+    let seeds = d.join("seeds.txt");
+    std::fs::write(&seeds, format!("http://{addr}/\n")).unwrap();
+    let home = d.join("home");
+    let crawl = |out: &str, extra: &[&str]| {
+        let out = d.join(out);
+        let mut args = vec![
+            "crawl",
+            "--seeds",
+            s(&seeds),
+            "--contact",
+            CONTACT,
+            "--out",
+            s(&out),
+            "--min-delay-ms",
+            "0",
+        ];
+        args.extend(extra);
+        (command(&args).env("HOME", &home).output().unwrap(), out)
+    };
+    // None made yet: how to make one, or how to do without.
+    let (o, out) = crawl("none", &[]);
+    let err = text(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    let how = "error: no link guesser in ~/mccrawl-data/guesser: make it with \
+               `HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py export`, or crawl with --breadth-first";
+    assert!(err.contains(how), "{err}");
+    assert!(!out.exists());
+    let nowhere = d.join("nowhere");
+    let (o, out) = crawl("elsewhere", &["--guesser", s(&nowhere)]);
+    assert_eq!(o.status.code(), Some(1));
+    let want = format!("error: no link guesser in {}:", nowhere.display());
+    assert!(text(&o.stderr).contains(&want), "{}", text(&o.stderr));
+    assert!(!out.exists());
+    // A broken one is refused before anything starts, by one process or by several.
+    let broken = d.join("broken");
+    common::word_model(&broken, &[]);
+    std::fs::write(broken.join("model.bin"), "MCGUESS1").unwrap();
+    for workers in ["1", "2"] {
+        let args = ["--guesser", s(&broken), "--workers", workers];
+        let (o, out) = crawl(&format!("broken-{workers}"), &args);
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("error: link guesser: ") && err.contains("model.bin is cut short"),
+            "{err}"
+        );
+        assert!(!out.exists(), "{err}");
+    }
+    // The one in ~/mccrawl-data/guesser, used by one process and by two.
+    let model = home.join("mccrawl-data").join("guesser");
+    common::word_model(&model, &[("a:b", 3.0)]);
+    for (workers, fact) in [
+        ("1", " · 128 slots · guesser · out "),
+        ("2", " · 2 workers · guesser · out "),
+    ] {
+        let (o, out) = crawl(&format!("run-{workers}"), &["--workers", workers]);
+        let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
+        assert!(o.status.success(), "{stderr}");
+        assert!(stderr.contains(fact), "{stderr}");
+        assert!(stdout.contains("3 pages"), "{stdout}");
+        let report = json(&out.join("report.json"));
+        assert_eq!(report["config"]["guesser"], s(&model), "{report}");
+    }
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
 fn a_stop_signal_ends_the_crawl_gracefully_and_a_second_quits_at_once() {
     let (addr, _) = site();
     let d = dir("stop");
@@ -432,6 +524,7 @@ fn a_stop_signal_ends_the_crawl_gracefully_and_a_second_quits_at_once() {
             s(out),
             "--min-delay-ms",
             "0",
+            "--breadth-first",
         ];
         start(command(&args).stdout(Stdio::piped()).stderr(Stdio::piped()))
     };
@@ -467,7 +560,7 @@ fn a_stop_signal_ends_the_crawl_gracefully_and_a_second_quits_at_once() {
     let stderr = read_all(child.stderr.take());
     assert!(status.success(), "{status:?}: {stderr}");
     assert!(
-        stderr.contains("carrying on · budget 100,000 · 128 slots"),
+        stderr.contains("carrying on · budget 100,000 · 128 slots · breadth-first"),
         "{stderr}"
     );
     let longer = json(&out.join("report.json"));

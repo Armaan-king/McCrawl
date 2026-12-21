@@ -10,6 +10,7 @@ use crate::{
     dedup::{body_hash, simhash},
     fetch::{FetchConfig, FetchError, FetchResponse, Fetcher},
     frontier::{Frontier, FrontierConfig, HostId, Job, Next, Outcome, UrlEntry},
+    guesser::{self, Guesser},
     journal::Journal,
     metrics::{Links, Progress, Report, Tally, Totals},
     parse::parse,
@@ -107,6 +108,9 @@ pub struct CrawlConfig {
     pub save_every: Duration,
     /// Carry on the crawl saved in `out_dir` instead of starting one: see `checkpoint::resume`.
     pub resume: bool,
+    /// The link guesser's directory (`ml/guesser.py export`): each link is queued by its chance of
+    /// leading to a good page, best first. `None`: breadth-first (by depth), as older saves were.
+    pub guesser: Option<PathBuf>,
 }
 
 // -----------------------------------------------------------------------------
@@ -134,6 +138,7 @@ impl CrawlConfig {
             outage_pause: Duration::from_secs(2),
             save_every: Duration::from_secs(60),
             resume: false,
+            guesser: None,
         }
     }
 }
@@ -410,6 +415,13 @@ async fn crawl(
     shutdown: impl Future<Output = ()>,
 ) -> Result<Totals, BoxError> {
     validate(&cfg)?;
+    // Loaded before anything is written, so a broken model stops the crawl before it starts.
+    let guesser = match &cfg.guesser {
+        Some(dir) => Some(Arc::new(
+            Guesser::load(dir).map_err(|e| format!("link guesser: {e}"))?,
+        )),
+        None => None,
+    };
     let (mut mesh, mut orders) = worker.map(|w| (w.mesh, w.orders)).unzip();
     if cfg.out_dir.join("worker-0").exists() {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
@@ -468,10 +480,10 @@ async fn crawl(
     let parse_rx = Arc::new(Mutex::new(parse_rx));
     let pool = (0..parsers)
         .map(|i| {
-            let jobs = parse_rx.clone();
+            let (jobs, guesser) = (parse_rx.clone(), guesser.clone());
             thread::Builder::new()
                 .name(format!("parse-{i}"))
-                .spawn(move || parse_worker(&jobs))
+                .spawn(move || parse_worker(&jobs, guesser.as_deref()))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let ctx = Arc::new(Ctx {
@@ -1051,21 +1063,22 @@ fn on_done(
 
 // -----------------------------------------------------------------------------
 
-fn parse_worker(jobs: &Mutex<mpsc::Receiver<ParseJob>>) {
+fn parse_worker(jobs: &Mutex<mpsc::Receiver<ParseJob>>, guesser: Option<&Guesser>) {
     loop {
         // The lock is held only while waiting for the next job.
         let Some(job) = jobs.lock().unwrap().blocking_recv() else {
             return;
         };
         // A panic drops `reply`, which tells the fetch task.
-        let _ = catch_unwind(AssertUnwindSafe(|| parse_page(job)));
+        let _ = catch_unwind(AssertUnwindSafe(|| parse_page(job, guesser)));
     }
 }
 
 // -----------------------------------------------------------------------------
 
-/// Parses one page and answers with its row, WARC record included, and the links to follow.
-fn parse_page(job: ParseJob) {
+/// Parses one page and answers with its row, WARC record included, and the links to follow,
+/// queued by the guesser's chance if there is one, else by depth.
+fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
     let ParseJob {
         entry,
         resp,
@@ -1080,7 +1093,14 @@ fn parse_page(job: ParseJob) {
         page.links
             .iter()
             .filter(|l| !l.nofollow)
-            .map(|l| UrlEntry::child(l.url.clone(), &entry, parent.clone()))
+            .map(|l| {
+                let mut child = UrlEntry::child(l.url.clone(), &entry, parent.clone());
+                if let Some(g) = guesser {
+                    child.priority =
+                        guesser::priority(g.score(&entry.url, &l.url, &l.anchor, false));
+                }
+                child
+            })
             .collect()
     };
     let (fingerprint, hash) = (simhash(&page.text), body_hash(&resp.body));
@@ -1180,6 +1200,7 @@ pub(crate) fn write_report(
         "max_rate": cfg.max_rate,
         "outage_pause_secs": cfg.outage_pause.as_secs_f64(),
         "save_every_secs": cfg.save_every.as_secs_f64(),
+        "guesser": cfg.guesser,
         "parse_workers": cores_each(workers),
         "workers": workers,
         "worker": worker,

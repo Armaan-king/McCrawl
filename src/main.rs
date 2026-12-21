@@ -13,6 +13,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
 use mccrawl::{
     checkpoint,
     crawler::{self, BoxError, CrawlConfig},
+    guesser,
     metrics::{self, Progress, Report},
     mockweb::{self, MockConfig},
     ui::{self, Dashboard, Live, Paint, Theme},
@@ -62,7 +63,7 @@ struct CrawlArgs {
     /// Carry on a crawl that was stopped or crashed, with the settings it had
     #[arg(long, value_name = "DIR", conflicts_with_all = [
         "seeds", "contact", "out", "budget", "concurrency", "per_host_cap", "min_delay_ms",
-        "max_rate", "workers", "save_every_ms",
+        "max_rate", "workers", "save_every_ms", "guesser", "breadth_first",
     ])]
     resume: Option<PathBuf>,
     /// Output directory, which must not hold an earlier crawl [default: ~/mccrawl-data/run-<unix time>]
@@ -92,6 +93,12 @@ struct CrawlArgs {
     /// Time between two saves, in ms (at most a day); a crash loses what came after the last one
     #[arg(long, default_value_t = 60_000, value_parser = value_parser!(u64).range(1..=86_400_000))]
     save_every_ms: u64,
+    /// Link guesser that orders the crawl, best links first (`ml/guesser.py export`) [default: ~/mccrawl-data/guesser]
+    #[arg(long, value_name = "DIR")]
+    guesser: Option<PathBuf>,
+    /// Fetch links in the order found (by depth) instead of by the guesser; kept to compare the two
+    #[arg(long, conflicts_with = "guesser")]
+    breadth_first: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -227,7 +234,13 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         + &k.label(" · ")
         + &k.value(&ui::count(cfg.concurrency as u64))
         + &k.label(" slots")
-        + &workers_fact(&k, workers);
+        + &workers_fact(&k, workers)
+        + &k.label(" · ")
+        + &k.value(if cfg.guesser.is_some() {
+            "guesser"
+        } else {
+            "breadth-first"
+        });
     banner(
         &k,
         "crawl",
@@ -277,6 +290,23 @@ fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
         Some(out) => out.clone(),
         None => default_out("run")?,
     };
+    let guesser = match (&a.guesser, a.breadth_first) {
+        (_, true) => None,
+        (Some(dir), false) => Some(dir.clone()),
+        (None, false) => Some(
+            guesser::default_dir().ok_or("HOME is not set; pass --guesser or --breadth-first")?,
+        ),
+    };
+    if let Some(dir) = &guesser
+        && !dir.join("model.bin").exists()
+    {
+        return Err(format!(
+            "no link guesser in {}: make it with `HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py export`, \
+             or crawl with --breadth-first",
+            tilde(dir)
+        )
+        .into());
+    }
     Ok(CrawlConfig {
         budget: a.budget,
         concurrency: a.concurrency as usize,
@@ -285,6 +315,7 @@ fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
         max_rate: a.max_rate,
         save_every: Duration::from_millis(a.save_every_ms),
         user_agent,
+        guesser,
         ..CrawlConfig::new(seeds, out)
     })
 }

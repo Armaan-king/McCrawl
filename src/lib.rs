@@ -3,6 +3,7 @@ pub mod crawler;
 pub mod dedup;
 pub mod fetch;
 pub mod frontier;
+pub mod guesser;
 pub mod journal;
 pub mod metrics;
 pub mod mockweb;

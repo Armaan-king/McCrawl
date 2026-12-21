@@ -30,6 +30,7 @@ use crate::{
     checkpoint::{self, Checkpoint},
     crawler::{self, BoxError, CrawlConfig, Order, PROGRESS_EVERY, Worker},
     frontier::FrontierStats,
+    guesser::Guesser,
     metrics::{Links, Progress, Report, Tally, Totals},
     shard::Mesh,
     store::StoreSummary,
@@ -354,6 +355,10 @@ fn check(cfg: &CrawlConfig, workers: usize) -> Result<(), BoxError> {
         if !cfg.resume && cfg.out_dir.join(name).exists() {
             return Err(io::Error::from(io::ErrorKind::AlreadyExists).into());
         }
+    }
+    // Each worker loads it again; a broken one is refused here once, not by every worker.
+    if let Some(dir) = &cfg.guesser {
+        Guesser::load(dir).map_err(|e| format!("link guesser: {e}"))?;
     }
     Ok(())
 }

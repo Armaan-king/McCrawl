@@ -9,6 +9,9 @@ clap = { version = "4.6.8", features = ["derive"] }
 # zlib-rs: deflate took 66% of the crawl's CPU with the default backend (miniz_oxide).
 # The feature switches every flate2 user to it, reqwest's gzip decoding included.
 flate2 = { version = "1.1.11", features = ["zlib-rs"] }
+# The link guesser's word pieces: the same library and line (0.23) as Python's `tokenizers`, so the
+# pieces match ml/guesser.py exactly; no C regex library (onig), the pure-Rust one instead.
+tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 libc = "0.2.191"
 lol_html = "3.0.3"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "zstd", "hickory-dns"] }

@@ -353,6 +353,7 @@ fn killed_and_resumed(workers: &str, who: Kill) {
         "50",
         "--workers",
         workers,
+        "--breadth-first",
     ]);
     for after in [20, 70, 120] {
         until("enough pages", || sites.pages() >= after);
@@ -438,7 +439,7 @@ fn workers_left_by_a_crash_keep_the_saves_they_made_together() {
     let mut args = vec!["--seeds", seeds.to_str().unwrap(), "--out"];
     args.extend([out.to_str().unwrap(), "--contact", "a@example.com"]);
     // The first save, at the start, is the only one.
-    args.extend(["--min-delay-ms", "50", "--workers", "3"]);
+    args.extend(["--min-delay-ms", "50", "--workers", "3", "--breadth-first"]);
     let spent = || -> Vec<u64> {
         let save = |i| json(&out.join(format!("worker-{i}/checkpoint.json")));
         let spent = |i| save(i)["state"]["spent"].as_u64().unwrap();

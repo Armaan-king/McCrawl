@@ -707,7 +707,14 @@ fn start(out: &Path, pages: Pages) -> (Running, Site, Vec<u32>) {
         .collect();
     std::fs::write(out.join("seeds.txt"), seeds).unwrap();
     let child = Command::new(BIN)
-        .args(["crawl", "--workers", "3", "--min-delay-ms", "5"])
+        .args([
+            "crawl",
+            "--workers",
+            "3",
+            "--min-delay-ms",
+            "5",
+            "--breadth-first",
+        ])
         .args(["--contact", "https://example.com/bot", "--seeds"])
         .arg(out.join("seeds.txt"))
         .arg("--out")

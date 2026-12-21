@@ -1,6 +1,8 @@
 //! Whole crawls: against the mock web, and against small hand-written sites that each test one
 //! rule end to end (redirects, retries, robots.txt, nofollow, slots, shutdown, failures).
 
+mod common;
+
 use axum::{
     Router,
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Uri},
@@ -56,10 +58,17 @@ fn settings_survive_a_trip_through_json() {
         outage_pause: Duration::from_micros(7),
         save_every: Duration::from_millis(250),
         resume: true,
+        guesser: Some(PathBuf::from("/g/ü")),
         ..CrawlConfig::new(seeds, PathBuf::from("/out put/ü"))
     };
     let back: CrawlConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(format!("{back:?}"), format!("{cfg:?}"));
+    // Saved before the guesser existed: breadth-first, as it was.
+    let mut old = serde_json::to_value(&cfg).unwrap();
+    old.as_object_mut().unwrap().remove("guesser").unwrap();
+    let back: CrawlConfig = serde_json::from_value(old).unwrap();
+    assert_eq!(back.guesser, None);
+    assert_eq!(CrawlConfig::new(Vec::new(), PathBuf::new()).guesser, None);
 }
 
 fn out_dir(name: &str) -> PathBuf {
@@ -1364,4 +1373,80 @@ async fn fetches_running_when_an_outage_is_noticed_are_given_back() {
     assert_eq!(site.hits("slow.test", "/robots.txt"), 1 + 3);
     assert_eq!(r.frontier.dead_hosts, 1);
     std::fs::remove_dir_all(&out).ok();
+}
+
+/// The front page links to 10 pages with "bad" link text, then 10 with "good" link text. A
+/// guesser that likes "good" fetches those first; breadth-first takes them in the order found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_guesser_fetches_the_likeliest_links_first() {
+    let site = serve(|_, path, _| match path {
+        "/" => Reply::html(
+            (0..10)
+                .map(|i| format!("<a href=/bad-{i}>bad</a> "))
+                .chain((0..10).map(|i| format!("<a href=/good-{i}>good</a> ")))
+                .collect::<String>(),
+        ),
+        _ => Reply::html("x"),
+    })
+    .await;
+    let model = out_dir("guesser-model");
+    common::word_model(&model, &[("a:good", 5.0)]);
+    let g = mccrawl::guesser::Guesser::load(&model).unwrap();
+    let (src, dst) = (site.url("a.test", "/"), site.url("a.test", "/x"));
+    assert!(g.score(&src, &dst, "good", false) > 0.99 && g.score(&src, &dst, "bad", false) == 0.5);
+    // The pages each crawl fetched after the front page, in order.
+    let order = |host: &'static str, guesser: Option<PathBuf>| {
+        let site = &site;
+        async move {
+            let out = out_dir(&format!("order-{host}"));
+            let cfg = CrawlConfig {
+                budget: 11,
+                guesser: guesser.clone(),
+                ..config(vec![site.url(host, "/")], &out, site.resolve(&[host]))
+            };
+            let r = crawl(cfg).await.unwrap();
+            assert_eq!(r.pages, 11);
+            let report: Value =
+                serde_json::from_slice(&std::fs::read(out.join("report.json")).unwrap()).unwrap();
+            assert_eq!(report["config"]["guesser"], serde_json::json!(guesser));
+            std::fs::remove_dir_all(&out).ok();
+            let paths: Vec<String> = site.times(host).into_iter().map(|(p, _)| p).collect();
+            assert_eq!(paths[..2], ["/robots.txt", "/"]);
+            paths[2..]
+                .iter()
+                .map(|p| p[1..p.find('-').unwrap()].to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(order("a.test", Some(model.clone())).await, vec!["good"; 10]);
+    assert_eq!(order("b.test", None).await, vec!["bad"; 10]);
+    std::fs::remove_dir_all(&model).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broken_guesser_stops_the_crawl_before_it_starts() {
+    let site = serve(|_, _, _| Reply::html("x")).await;
+    let model = out_dir("broken-model");
+    common::word_model(&model, &[]);
+    std::fs::write(model.join("model.bin"), "not a model").unwrap();
+    let missing = out_dir("missing-model");
+    for (dir, want) in [(&model, "wrong start"), (&missing, "model.bin")] {
+        let out = out_dir("broken");
+        let cfg = CrawlConfig {
+            guesser: Some(dir.clone()),
+            ..config(
+                vec![site.url("a.test", "/")],
+                &out,
+                site.resolve(&["a.test"]),
+            )
+        };
+        let err = crawl(cfg).await.unwrap_err().to_string();
+        assert!(
+            err.starts_with("link guesser: ") && err.contains(want),
+            "{err}"
+        );
+        assert!(!out.exists(), "{err}: the output was created");
+    }
+    assert_eq!(site.requests(), 0);
+    std::fs::remove_dir_all(&model).ok();
 }

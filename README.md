@@ -245,8 +245,13 @@ Not measured: memory on a real crawl in one process, with the to-do list on disk
 Build once, with `cargo build --release`; the program is `mccrawl`.
 
 ```sh
-# Crawl real sites. --contact goes into the User-Agent so site owners can reach you.
+# Crawl real sites, the links most likely to lead to good pages first (the link guesser in
+# ~/mccrawl-data/guesser, made by `ml/guesser.py export`). --contact goes into the User-Agent
+# so site owners can reach you.
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler
+
+# The same without a guesser: links in the order they were found (breadth-first)
+mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --breadth-first
 
 # The same, opening at most 60 new connections a second (for a router that struggles)
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --max-rate 60
