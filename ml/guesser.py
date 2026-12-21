@@ -2,6 +2,7 @@
 downloading it.
 
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py train   # learn from data/links.jsonl (training sites only), save data/guesser.npz
+    HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py train LINKS...   # the same from several link tables (ml/links.py)
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py test    # the locked test on the test sites: runs once, then shows the saved result
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py compare   # the words alone vs adding a text encoder, on training sites
     HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py export    # write the saved model for the crawler to ~/mccrawl-data/guesser
@@ -211,8 +212,10 @@ def same_settings(m):
         == (BUCKETS, MAX_DEPTH, "fnv1a-64", *POTION, HIDDEN)
 
 
-def train():
-    rows = [json.loads(line) for line in LINKS.open()]
+def train(*tables):
+    """Learns from the link tables (data/links.jsonl if none) and saves data/guesser.npz. A page in two
+    tables, from two crawls, still counts once in all (`weights`)."""
+    rows = [json.loads(line) for table in tables or (LINKS,) for line in Path(table).open()]
     held = test_sites(rows)
     tr, te = sides(rows, held)
     test_pages = {rows[i]["dst"] for i in te}
@@ -227,7 +230,7 @@ def train():
     F, E = inputs(rows)
     a, top, base = check(rows, F, E, y)
     print(f"check, 5 folds of whole training sites, each target page counted once ({base:.1%} of them good):")
-    print(f"  words + potion: AUC {a:.3f}, good among its top {TOP:.0%} of links: {top:.1%} (expected about 0.82 and 76-77%)")
+    print(f"  words + potion: AUC {a:.3f}, good among its top {TOP:.0%} of links: {top:.1%} (about 0.82 and 76-77% on data/links.jsonl alone)")
     m = fit_net(F, E, y, weights(rows))
     np.savez(GUESSER, **{k: np.asarray(v, np.float32) for k, v in m.items()}, buckets=BUCKETS, max_depth=MAX_DEPTH,
              hash="fnv1a-64", encoder=POTION[0], revision=POTION[1], hidden=HIDDEN)
@@ -435,6 +438,8 @@ def compare(seeds=(0, 1, 2)):
 
 if __name__ == "__main__":
     commands = {"train": train, "test": test, "compare": compare, "export": export}
-    if len(sys.argv) != 2 or sys.argv[1] not in commands:
+    if len(sys.argv) < 2 or sys.argv[1] not in commands or (len(sys.argv) > 2 and sys.argv[1] != "train"):
         sys.exit(__doc__)
-    commands[sys.argv[1]]()
+    if missing := [a for a in sys.argv[2:] if not Path(a).is_file()]:
+        sys.exit(f"no such link table: {', '.join(missing)}")
+    commands[sys.argv[1]](*sys.argv[2:])
