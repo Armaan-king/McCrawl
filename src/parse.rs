@@ -1,5 +1,5 @@
 //! One streaming pass over a page's HTML (lol_html, no DOM): links with their anchor text, the
-//! title, the visible text, the canonical URL and the robots meta directives.
+//! title, the visible text, the canonical URL, the robots meta directives and a meta refresh.
 
 use crate::urlnorm::normalize;
 use lol_html::html_content::{TextChunk, TextType};
@@ -32,6 +32,10 @@ pub struct Parsed {
     pub nofollow: bool,
     /// Valid http(s) links in document order, normalized; duplicates kept.
     pub links: Vec<Link>,
+    /// `<meta http-equiv="refresh" content="5; url=/new">`: the delay in seconds and the http(s)
+    /// address it sends the browser to. Only the first one a browser would obey counts; one that
+    /// only reloads the page gives none.
+    pub refresh: Option<(u64, Url)>,
 }
 
 // -----------------------------------------------------------------------------
@@ -41,6 +45,7 @@ struct State {
     out: Parsed,
     base: Url,
     base_seen: bool,
+    refresh_seen: bool,
     /// The link collecting anchor text; `None` inside an `<a>` whose href was rejected.
     anchor: Option<usize>,
     title_done: bool,
@@ -61,6 +66,7 @@ pub fn parse(page_url: &Url, html: &[u8]) -> Parsed {
         out: Parsed::default(),
         base: page_url.clone(),
         base_seen: false,
+        refresh_seen: false,
         anchor: None,
         title_done: false,
     });
@@ -152,6 +158,20 @@ pub fn parse(page_url: &Url, html: &[u8]) -> Parsed {
             }
             Ok(())
         }))
+        .append_element_content_handler(element!("meta[http-equiv][content]", |el| {
+            let s = &mut *st.borrow_mut();
+            let is_refresh = el
+                .get_attribute("http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("refresh"));
+            if is_refresh && !s.refresh_seen {
+                let content = el.get_attribute("content").unwrap_or_default();
+                if let Some((delay, to)) = refresh(&decode_entities(&content)) {
+                    s.refresh_seen = true;
+                    s.out.refresh = normalize(&s.base, to).map(|url| (delay, url));
+                }
+            }
+            Ok(())
+        }))
         .append_document_content_handler(doc_text!(|t| {
             if t.text_type() == TextType::Data {
                 push_text(&mut st.borrow_mut().out.text, t);
@@ -176,6 +196,55 @@ pub fn parse(page_url: &Url, html: &[u8]) -> Parsed {
 
 fn resolve(base: &Url, href: Option<String>) -> Option<Url> {
     normalize(base, &decode_entities(&href?))
+}
+
+// -----------------------------------------------------------------------------
+
+/// A refresh's `content` read as the HTML standard says browsers read it: the delay in seconds and
+/// the address as written ("" for the page itself). `None` if a browser would ignore it.
+fn refresh(content: &str) -> Option<(u64, &str)> {
+    let space = |c: char| c.is_ascii_whitespace();
+    let s = content.trim_start_matches(space);
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    if digits == 0 && !s.starts_with('.') {
+        return None;
+    }
+    // Too many digits for a number: a delay no one waits for.
+    let delay = if digits == 0 {
+        0
+    } else {
+        s[..digits].parse().unwrap_or(u64::MAX)
+    };
+    let s = s.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if s.is_empty() {
+        return Some((delay, ""));
+    }
+    if !s.starts_with([';', ',']) && !s.starts_with(space) {
+        return None;
+    }
+    let s = s.trim_start_matches(space);
+    let s = s
+        .strip_prefix([';', ','])
+        .unwrap_or(s)
+        .trim_start_matches(space);
+    // `url=` may be left out; quotes around the address may be left open.
+    let s = match s.get(..3) {
+        Some(url) if url.eq_ignore_ascii_case("url") => {
+            match s[3..].trim_start_matches(space).strip_prefix('=') {
+                Some(rest) => rest.trim_start_matches(space),
+                None => return Some((delay, s)),
+            }
+        }
+        _ => s,
+    };
+    let to = match s.strip_prefix(['"', '\'']) {
+        Some(rest) => {
+            let quote = s.as_bytes()[0] as char;
+            rest.split(quote).next().unwrap_or(rest)
+        }
+        None => s,
+    };
+    Some((delay, to))
 }
 
 // -----------------------------------------------------------------------------

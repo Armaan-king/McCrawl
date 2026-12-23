@@ -52,6 +52,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_RETRIES: u8 = 2;
 const MAX_REDIRECT_HOPS: u8 = 5;
+/// A `<meta http-equiv="refresh">` that moves on within this many seconds is followed like a
+/// redirect. Longer ones are mostly sessions timing out (`1800; url=/logout`).
+const MAX_REFRESH_DELAY: u64 = 10;
 const MAX_HOST_FAILURES: u32 = 5;
 const MAX_ROBOTS_ATTEMPTS: u32 = 3;
 const MAX_BACKOFF: Duration = Duration::from_secs(600);
@@ -194,10 +197,11 @@ struct ParseJob {
 
 // -----------------------------------------------------------------------------
 
-/// What a page fetch leaves behind: its row, and the links to follow.
+/// What a page fetch leaves behind: its row, the links to follow, and where a meta refresh sends it.
 struct Output {
     row: StoreMsg,
     links: Vec<UrlEntry>,
+    refresh: Option<Url>,
 }
 
 // -----------------------------------------------------------------------------
@@ -964,7 +968,7 @@ fn on_done(
     let now = Instant::now();
     // No response at all: a timeout or a failed connection (DNS, refused, TLS).
     let unanswered = |e: &FetchError| e.retryable();
-    let (host, entry, result, output) = match done {
+    let (host, entry, result, mut output) = match done {
         Done::Robots {
             host,
             url,
@@ -1034,6 +1038,8 @@ fn on_done(
             frontier.complete_page(host, outcome, now);
             let redirect = (300..400).contains(&m.status).then_some(m.location);
             let target = redirect.flatten().and_then(|l| normalize(&entry.url, &l));
+            // A page that moves on by meta refresh (only 2xx pages are parsed) is one too.
+            let target = target.or(output.refresh.take());
             (m.status == 429 || server_error, target)
         }
     };
@@ -1095,6 +1101,10 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
         reply,
     } = job;
     let page = parse(&entry.url, &resp.body);
+    let refresh = page
+        .refresh
+        .filter(|(delay, _)| *delay <= MAX_REFRESH_DELAY)
+        .map(|(_, url)| url);
     let links = if page.nofollow {
         Vec::new()
     } else {
@@ -1142,7 +1152,11 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
             truncated: resp.truncated,
         },
     );
-    let _ = reply.send(Output { row, links }); // an abandoned fetch isn't listening
+    let _ = reply.send(Output {
+        row,
+        links,
+        refresh,
+    }); // an abandoned fetch isn't listening
 }
 
 // -----------------------------------------------------------------------------
@@ -1171,7 +1185,11 @@ fn row(record: PageRecord) -> Output {
         warc: None,
     };
     let links = Vec::new();
-    Output { row, links }
+    Output {
+        row,
+        links,
+        refresh: None,
+    }
 }
 
 // -----------------------------------------------------------------------------

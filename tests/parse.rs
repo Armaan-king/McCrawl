@@ -401,3 +401,92 @@ fn big_page() {
     assert_eq!(page.links[49_999].anchor, "l49999");
     assert!(page.text.starts_with("w0 l0 w1 l1 "));
 }
+
+// ---------- meta refresh ----------
+
+fn refresh(content: &str) -> Option<(u64, String)> {
+    let html = format!(r#"<meta http-equiv="refresh" content="{content}">"#);
+    p(&html)
+        .refresh
+        .map(|(delay, url)| (delay, url.to_string()))
+}
+
+fn to(delay: u64, url: &str) -> Option<(u64, String)> {
+    Some((delay, url.to_owned()))
+}
+
+#[test]
+fn a_meta_refresh_is_read_as_browsers_read_it() {
+    for (content, want) in [
+        ("0; url=https://b.org/new", to(0, "https://b.org/new")),
+        ("0;URL=/new", to(0, "https://a.com/new")),
+        ("5 ; Url = new", to(5, "https://a.com/dir/new")),
+        ("3, url=/new", to(3, "https://a.com/new")),
+        ("0 /new", to(0, "https://a.com/new")),
+        ("0; /new", to(0, "https://a.com/new")),
+        // Quotes, closed or not; the address ends at the closing one.
+        ("0; url='/new' trailing", to(0, "https://a.com/new")),
+        ("0; url=&quot;/new&quot;", to(0, "https://a.com/new")),
+        ("0; url='/new", to(0, "https://a.com/new")),
+        ("0; url= '/new'", to(0, "https://a.com/new")),
+        // Fractions are cut off; a delay that starts with one is 0.
+        ("1.9; url=/new", to(1, "https://a.com/new")),
+        (".5; url=/new", to(0, "https://a.com/new")),
+        ("  10;url=/new", to(10, "https://a.com/new")),
+        (
+            "99999999999999999999999; url=/new",
+            to(u64::MAX, "https://a.com/new"),
+        ),
+        // No `=`: the whole rest is the address.
+        ("0; urlx", to(0, "https://a.com/dir/urlx")),
+        ("0; url /new", to(0, "https://a.com/dir/url%20/new")),
+        ("0; u/new", to(0, "https://a.com/dir/u/new")),
+        ("0; url=/a?b=1&amp;c=2", to(0, "https://a.com/a?b=1&c=2")),
+    ] {
+        assert_eq!(refresh(content), want, "{content}");
+    }
+}
+
+#[test]
+fn a_refresh_that_only_reloads_or_that_a_browser_ignores_gives_nothing() {
+    for content in [
+        "",
+        "  ",
+        "5",
+        "5;",
+        "5; url=",
+        "x; url=/new",
+        "-1; url=/new",
+        "5x; url=/new",
+        "0; url=mailto:a@b.c",
+        "0; url=javascript:go()",
+        "0; url=http://",
+    ] {
+        assert_eq!(refresh(content), None, "{content:?}");
+    }
+    for html in [
+        r#"<meta http-equiv="Content-Type" content="0; url=/new">"#,
+        r#"<meta name="refresh" content="0; url=/new">"#,
+        r#"<meta http-equiv="refresh">"#,
+        r#"<meta http-equiv="refreshx" content="0; url=/new">"#,
+    ] {
+        assert!(p(html).refresh.is_none(), "{html}");
+    }
+}
+
+#[test]
+fn the_first_refresh_a_browser_would_obey_counts() {
+    let first = |html: &str| p(html).refresh.map(|(d, u)| (d, u.to_string()));
+    let html = r#"<meta http-equiv="REFRESH" content="1; url=/one"><meta http-equiv=refresh content="0; url=/two">"#;
+    assert_eq!(first(html), to(1, "https://a.com/one"));
+    // One a browser ignores doesn't count; one that only reloads does.
+    let html =
+        r#"<meta http-equiv=refresh content="soon"><meta http-equiv=refresh content="2;url=/two">"#;
+    assert_eq!(first(html), to(2, "https://a.com/two"));
+    let html =
+        r#"<meta http-equiv=refresh content="30"><meta http-equiv=refresh content="0;url=/two">"#;
+    assert_eq!(first(html), None);
+    // Relative to <base>, in the body too.
+    let html = r#"<base href="https://cdn.a.com/x/"><body><meta http-equiv=" refresh " content="0;url=y"></body>"#;
+    assert_eq!(first(html), to(0, "https://cdn.a.com/x/y"));
+}

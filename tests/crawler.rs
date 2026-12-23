@@ -713,6 +713,95 @@ async fn follows_redirects_retries_failures_and_obeys_robots_and_nofollow() {
     std::fs::remove_dir_all(&out).ok();
 }
 
+/// Pages that move on by `<meta http-equiv="refresh">`.
+fn refreshing(host: &str, path: &str, _: usize) -> Reply {
+    let (name, port) = host.split_once(':').unwrap();
+    let meta = |content: &str| {
+        Reply::html(format!(
+            r#"<meta http-equiv="refresh" content="{content}">"#
+        ))
+    };
+    let hop = |p: &str| p.rsplit('/').next().unwrap().parse::<u32>().unwrap();
+    match (name, path) {
+        ("r.test", "/") => Reply::html(
+            ["/m/0", "/h/0", "/soon", "/late", "/self", "/bare", "/cross"]
+                .map(|p| format!(r#"<a href="{p}">x</a> "#))
+                .concat(),
+        ),
+        // Endless chains: only meta refreshes, and every other hop an HTTP redirect.
+        ("r.test", p) if p.starts_with("/m/") => meta(&format!("0; url=/m/{}", hop(p) + 1)),
+        ("r.test", p) if p.starts_with("/h/") && hop(p) % 2 == 0 => {
+            Reply::new(302).header("location", format!("/h/{}", hop(p) + 1))
+        }
+        ("r.test", p) if p.starts_with("/h/") => meta(&format!("0; url=/h/{}", hop(p) + 1)),
+        ("r.test", "/soon") => Reply::html(
+            r#"<meta http-equiv="refresh" content="10; url=/after-soon"><a href="/linked">l</a>"#,
+        ),
+        ("r.test", "/late") => meta("11; url=/after-late"),
+        ("r.test", "/self") => meta("0; url=/self"),
+        ("r.test", "/bare") => meta("5"),
+        ("r.test", "/cross") => meta(&format!("0; url=http://s.test:{port}/landing")),
+        _ => Reply::html("the end"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_meta_refresh_within_10_seconds_is_followed_like_a_redirect() {
+    let site = serve(refreshing).await;
+    let out = out_dir("refresh");
+    let home = site.url("r.test", "/");
+    let cfg = config(
+        vec![home.clone()],
+        &out,
+        site.resolve(&["r.test", "s.test"]),
+    );
+    let r = tokio::time::timeout(LIMIT, crawl(cfg))
+        .await
+        .unwrap()
+        .unwrap();
+    let hits = |host: &str, path: &str| site.hits(host, path);
+    // At most 5 hops, whichever kind of redirect they are.
+    for chain in ["m", "h"] {
+        for k in 0..=5 {
+            assert_eq!(hits("r.test", &format!("/{chain}/{k}")), 1, "/{chain}/{k}");
+        }
+        assert_eq!(hits("r.test", &format!("/{chain}/6")), 0, "/{chain}/6");
+    }
+    // A refresh page's own links are followed too; a refresh after 11 s isn't.
+    for (path, n) in [
+        ("/after-soon", 1),
+        ("/linked", 1),
+        ("/after-late", 0),
+        ("/self", 1),
+        ("/bare", 1),
+    ] {
+        assert_eq!(hits("r.test", path), n, "{path}");
+    }
+    // To another site, through its robots.txt.
+    assert_eq!(
+        (hits("s.test", "/robots.txt"), hits("s.test", "/landing")),
+        (1, 1)
+    );
+    // Queued: 5 + 5 hops, /after-soon and /landing (/self was seen already).
+    assert_eq!(r.redirects, 12);
+    // The target stands in for the link that led to the page: same depth, priority and parent.
+    let rows = rows(&out);
+    let row = |path: &str| {
+        let url = site.url("r.test", path);
+        rows.iter()
+            .find(|r| r["url"] == url.as_str())
+            .unwrap()
+            .clone()
+    };
+    let (soon, after) = (row("/soon"), row("/after-soon"));
+    assert_eq!(soon["status"], 200);
+    for field in ["depth", "priority", "parent_url"] {
+        assert_eq!(after[field], soon[field], "{field}");
+    }
+    assert_eq!(after["parent_url"], home.as_str());
+    std::fs::remove_dir_all(&out).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn never_runs_more_fetches_at_once_than_the_concurrency() {
     let site = serve(|_, path, _| {
