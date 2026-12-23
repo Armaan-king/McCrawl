@@ -281,6 +281,11 @@ mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://examp
 # The same crawl, split between 4 processes
 mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --workers 4
 
+# Pages that stay empty until their JavaScript runs are opened in headless Chromium, which must be
+# installed (for example `sudo pacman -S chromium`). Each such page costs one more fetch of the budget;
+# 4 browser tabs by default, each about 100 to 300 MB of memory
+mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --render --render-tabs 4
+
 # Carry on a crawl that was stopped or crashed, with the settings it had
 mccrawl crawl --resume ~/mccrawl-data/run-<id>
 
@@ -300,6 +305,10 @@ A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fet
 
 With `--workers N`, each worker writes its own `worker-0/`, `worker-1/`, … with all of these files, and the `report.json` next to them adds them up. To read every row: `cat run-<id>/worker-*/pages.jsonl`.
 
+With `--render`, a page that is empty until its script runs is opened again in the browser, after the site's usual wait. Its row says `"rendered": true` and has the text and links the browser showed; the web archive keeps the download, followed by the browser's version as a `conversion` record. If the browser fails, the row keeps the download and `render_error` says why.
+
+Bot checks ("Just a moment...", or a 403) are noticed and never got past: the row says `"bot_check": true`, its links aren't followed, the site's wait doubles, and five in a row drop the site. The same goes for a site that turns the browser away.
+
 ## The plan
 
 ### Five parts
@@ -310,7 +319,7 @@ Each part gets its own design, plan and build.
 flowchart LR
     SP1["1 · Core crawler<br/>fast and polite<br/>(done)"]:::done
     SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(done)"]:::done
-    SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages"]
+    SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages<br/>(done)"]:::done
     SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser"]
     SP5["5 · Search<br/>rate page quality, search<br/>the crawl by meaning"]
     SP1 --> SP2 --> SP3 --> SP4 --> SP5

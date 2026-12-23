@@ -32,6 +32,12 @@ pub struct Tally {
     pub outage: Duration,
     /// Fetches caught in an outage, given back to the frontier at no cost to budget or host.
     pub excused: u64,
+    /// Pages read as the browser showed them (`PageRecord::rendered`).
+    #[serde(default)]
+    pub rendered: u64,
+    /// Pages that were bot checks (`PageRecord::bot_check`).
+    #[serde(default)]
+    pub bot_checks: u64,
 }
 
 // -----------------------------------------------------------------------------
@@ -52,6 +58,8 @@ pub struct Report {
     pub outages: u64,
     pub outage_secs: f64,
     pub excused: u64,
+    pub rendered: u64,
+    pub bot_checks: u64,
     pub latency_p50_ms: u32,
     pub latency_p99_ms: u32,
     /// User + system CPU of the whole process, or of all of them. `None` off Linux.
@@ -97,6 +105,8 @@ impl Totals {
         t.outages += o.outages;
         t.outage += o.outage;
         t.excused += o.excused;
+        t.rendered += o.rendered;
+        t.bot_checks += o.bot_checks;
         add_frontier(&mut self.frontier, &other.frontier);
         let (s, o) = (&mut self.store, other.store);
         s.records += o.records;
@@ -128,6 +138,8 @@ impl Totals {
             outages: tally.outages,
             outage_secs: tally.outage.as_secs_f64(),
             excused: tally.excused,
+            rendered: tally.rendered,
+            bot_checks: tally.bot_checks,
             latency_p50_ms: percentile(&tally.latencies_ms, 0.5),
             latency_p99_ms: percentile(&tally.latencies_ms, 0.99),
             cpu_secs: self.cpu_secs,

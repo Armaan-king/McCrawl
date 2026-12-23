@@ -1180,6 +1180,8 @@ fn on_done(
             tally.page(m.status, m.bytes, m.elapsed);
             let success = (200..300).contains(&m.status);
             tally.non_html += u64::from(success && !m.is_html);
+            tally.rendered += u64::from(output.row.record.rendered);
+            tally.bot_checks += u64::from(output.check);
             let server_error = (500..600).contains(&m.status);
             let elapsed = m.elapsed;
             let outcome = match m.status {

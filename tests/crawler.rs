@@ -1757,6 +1757,9 @@ async fn a_shell_is_rendered_and_read_as_the_browser_shows_it() {
     assert_eq!(warc.matches("WARC-Type: conversion").count(), 3);
     assert_eq!(r.store.warc_records, 8);
     assert_eq!(report_json(&out)["config"]["render"], 2);
+    // `/app` and the two twins; `/check`, not rendered, is a bot check.
+    assert_eq!((r.rendered, r.bot_checks), (3, 1));
+    assert_eq!(report_json(&out)["rendered"], 3);
     std::fs::remove_dir_all(&out).ok();
 }
 
@@ -1899,6 +1902,7 @@ async fn a_bot_check_doubles_the_sites_wait_and_five_in_a_row_drop_it() {
     };
     let r = crawl(cfg).await.unwrap();
     assert_eq!((r.pages, r.frontier.dead_hosts), (6, 1));
+    assert_eq!((r.rendered, r.bot_checks), (0, 5));
     // The four pages left: the checks' link was never queued.
     assert_eq!(r.frontier.dropped_dead, 4);
     let times = site.times(HERE);
@@ -1947,7 +1951,7 @@ async fn a_site_that_turns_the_browser_away_keeps_the_download_and_is_a_bot_chec
         ..config(vec![site.url(HERE, "/")], &out, Vec::new())
     };
     let r = crawl(cfg).await.unwrap();
-    assert_eq!(r.pages, 5);
+    assert_eq!((r.pages, r.rendered, r.bot_checks), (5, 0, 3));
     let rows = rows(&out);
     for (path, error, check) in [
         ("/429", "render: the site answered 429", true),
@@ -2036,7 +2040,10 @@ async fn crawl_with_a_broken_browser() {
         ..config(vec![site.url(HERE, "/")], &out, Vec::new())
     };
     let e = crawl(cfg).await.unwrap_err().to_string();
-    assert!(e.contains("Chromium didn't start"), "{e}");
+    assert!(
+        e.contains("Chromium didn't start: it ended without a word"),
+        "{e}"
+    );
     assert!(!out.exists(), "something was written");
     assert_eq!(site.requests(), 0);
 }

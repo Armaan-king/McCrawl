@@ -431,9 +431,19 @@ async fn launch(user_agent: &str) -> Result<Live, String> {
         None
     })
     .await;
-    let Ok(Some(ws)) = found else {
-        let last = said.split_off(said.len().saturating_sub(3)).join(" / ");
-        return Err(format!("Chromium didn't start: {last}"));
+    let ws = match found {
+        Ok(Some(ws)) => ws,
+        _ if !said.is_empty() => {
+            let last = said.split_off(said.len().saturating_sub(3)).join(" / ");
+            return Err(format!("Chromium didn't start: {last}"));
+        }
+        Ok(None) => return Err("Chromium didn't start: it ended without a word".into()),
+        Err(_) => {
+            let secs = LAUNCH.as_secs();
+            return Err(format!(
+                "Chromium didn't start: not a word from it in {secs} s"
+            ));
+        }
     };
     // The rest of what it says is read and dropped, so it never waits on a full pipe.
     let mut rest = lines.into_inner();

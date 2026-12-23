@@ -706,13 +706,22 @@ pub fn summary(
             pair(count(r.store.near_dups), " near-duplicates"),
             pair(count(errors), " errors"),
         ),
+    ];
+    if r.rendered > 0 || r.bot_checks > 0 {
+        lines.push(format!(
+            "  {} · {}",
+            pair(count(r.rendered), " rendered"),
+            pair(count(r.bot_checks), " bot checks"),
+        ));
+    }
+    lines.extend([
         String::new(),
         format!("  {}{}", k.label("out     "), k.value(out)),
         format!(
             "          {}",
             k.label(&format!("{rows} · report.json · {files} WARC {noun}"))
         ),
-    ];
+    ]);
     if stopped_early {
         let command = format!("mccrawl crawl --resume {out}");
         lines.push(format!("  {}{}", k.label("resume  "), k.value(&command)));

@@ -32,6 +32,7 @@ use crate::{
     frontier::FrontierStats,
     guesser::Guesser,
     metrics::{Links, Progress, Report, Tally, Totals},
+    render::{self, Renderer},
     shard::Mesh,
     store::StoreSummary,
 };
@@ -164,7 +165,7 @@ pub async fn run(
     exe: &Path,
     shutdown: impl Future<Output = ()>,
 ) -> Result<Report, BoxError> {
-    check(&cfg, workers)?;
+    check(&cfg, workers).await?;
     let started = Instant::now();
     let token = token();
     let (tx, mut news) = mpsc::channel(workers * 4);
@@ -337,7 +338,7 @@ fn worker_dir(cfg: &CrawlConfig, index: usize) -> PathBuf {
 
 /// Refuses bad settings and an output directory that holds an earlier crawl, before anything
 /// starts.
-fn check(cfg: &CrawlConfig, workers: usize) -> Result<(), BoxError> {
+async fn check(cfg: &CrawlConfig, workers: usize) -> Result<(), BoxError> {
     crawler::validate(cfg)?;
     if workers == 0 {
         return Err("a crawl needs at least 1 worker".into());
@@ -359,6 +360,10 @@ fn check(cfg: &CrawlConfig, workers: usize) -> Result<(), BoxError> {
     // Each worker loads it again; a broken one is refused here once, not by every worker.
     if let Some(dir) = &cfg.guesser {
         Guesser::load(dir).map_err(|e| format!("link guesser: {e}"))?;
+    }
+    // And each starts a browser: one that can't start is found here, before anything is written.
+    if cfg.render > 0 {
+        Renderer::start(1, &cfg.user_agent, render::LIMIT).await?;
     }
     Ok(())
 }

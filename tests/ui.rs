@@ -542,6 +542,17 @@ fn the_summary_says_what_was_fetched_and_where_it_went() {
         "          pages.jsonl · report.json · 1 WARC file"
     );
     assert_eq!(early[7..], ["  resume  mccrawl crawl --resume /data"]);
+    // With pages rendered or bot checks met, a line says how many.
+    (r.rendered, r.bot_checks) = (1_204, 0);
+    let rendering = ui::summary(&plain(), &r, 1, false, "/data");
+    assert_eq!(rendering[3], want[3]);
+    assert_eq!(rendering[4], "  1,204 rendered · 0 bot checks");
+    assert_eq!(rendering[5..], early[4..7]);
+    (r.rendered, r.bot_checks) = (0, 3);
+    assert_eq!(
+        ui::summary(&plain(), &r, 1, false, "/data")[4],
+        "  0 rendered · 3 bot checks"
+    );
 }
 
 #[test]

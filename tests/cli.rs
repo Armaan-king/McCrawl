@@ -153,6 +153,12 @@ async fn respond(log: &Mutex<Vec<String>>, headers: &HeaderMap, path: &str) -> R
     }
     match path {
         "/" => Html(r#"<a href="/a">a</a> <a href="/b">b</a>"#).into_response(),
+        // Empty until its script runs.
+        "/app" => Html(
+            r#"<div id="root"></div><script>
+            document.getElementById('root').innerHTML = '<p>Written by the script</p>'</script>"#,
+        )
+        .into_response(),
         _ => Html("leaf").into_response(),
     }
 }
@@ -186,6 +192,8 @@ fn help_lists_every_command_and_flag() {
         "--guesser",
         "--breadth-first",
         "--explore",
+        "--render",
+        "--render-tabs",
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
@@ -217,7 +225,7 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         mccrawl(&args)
     };
     // Usage errors: clap's exit code 2.
-    let usage: [&[&str]; 24] = [
+    let usage: [&[&str]; 27] = [
         &[],
         &["--contact", CONTACT, "--budget", "0"],
         &["--contact", CONTACT, "--budget", "-1"],
@@ -242,6 +250,9 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--contact", CONTACT, "--theme", "neon"],
         &["--contact", CONTACT, "--bogus"],
         &["--contact", CONTACT, "--guesser", "somewhere"], // and --breadth-first
+        &["--contact", CONTACT, "--render-tabs", "2"],     // without --render
+        &["--contact", CONTACT, "--render", "--render-tabs", "0"],
+        &["--contact", CONTACT, "--render", "--render-tabs", "65"],
     ];
     for extra in usage {
         let o = crawl(extra);
@@ -256,6 +267,8 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         &["--guesser", "somewhere"],
         &["--breadth-first"],
         &["--explore", "0.1"],
+        &["--render"],
+        &["--render", "--render-tabs", "2"],
     ] {
         let o = mccrawl(&[&["crawl", "--resume", s(&d)], setting].concat());
         assert_eq!(o.status.code(), Some(2), "{setting:?}");
@@ -519,6 +532,81 @@ fn crawl_orders_by_the_link_guesser_unless_told_otherwise() {
     );
     let report = json(&out.join("report.json"));
     assert_eq!(report["config"]["explore"], 0.07, "{report}");
+    std::fs::remove_dir_all(&d).ok();
+}
+
+#[test]
+fn crawl_renders_pages_that_need_javascript_only_with_render() {
+    let (addr, _) = site();
+    let d = dir("render");
+    let seeds = d.join("seeds.txt");
+    std::fs::write(&seeds, format!("http://{addr}/app\n")).unwrap();
+    let crawl = |out: &str, chrome: Option<&str>, extra: &[&str]| {
+        let out = d.join(out);
+        let mut args = vec![
+            "crawl",
+            "--seeds",
+            s(&seeds),
+            "--contact",
+            CONTACT,
+            "--out",
+            s(&out),
+            "--min-delay-ms",
+            "0",
+            "--breadth-first",
+        ];
+        args.extend(extra);
+        let mut cmd = command(&args);
+        if let Some(chrome) = chrome {
+            cmd.env("CHROME", chrome);
+        }
+        (cmd.output().unwrap(), out)
+    };
+    let text_of = |out: &Path| {
+        let rows = std::fs::read_to_string(out.join("pages.jsonl")).unwrap();
+        let row: Value = serde_json::from_str(rows.lines().next().unwrap()).unwrap();
+        row["text"].as_str().unwrap().to_owned()
+    };
+    for (name, extra, tabs) in [
+        ("tabs", &["--render", "--render-tabs", "3"][..], 3),
+        ("on", &["--render"], 4),
+    ] {
+        let (o, out) = crawl(name, None, extra);
+        let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
+        assert!(o.status.success(), "{stderr}");
+        assert!(
+            stderr.contains(" · breadth-first · rendering · out "),
+            "{stderr}"
+        );
+        assert!(stdout.contains("  1 rendered · 0 bot checks"), "{stdout}");
+        let report = json(&out.join("report.json"));
+        assert_eq!(
+            (&report["config"]["render"], &report["rendered"]),
+            (&Value::from(tabs), &Value::from(1))
+        );
+        assert_eq!(text_of(&out), "Written by the script");
+    }
+    let (o, out) = crawl("off", None, &[]);
+    let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{stderr}");
+    assert!(
+        !stderr.contains("rendering") && !stdout.contains("rendered"),
+        "{stderr}{stdout}"
+    );
+    assert_eq!(json(&out.join("report.json"))["config"]["render"], 0);
+    assert_eq!(text_of(&out), "");
+    // A browser that can't start stops the crawl before anything is written, in one process or two.
+    for workers in ["1", "2"] {
+        let args = ["--render", "--workers", workers];
+        let (o, out) = crawl(&format!("broken-{workers}"), Some("/bin/false"), &args);
+        let err = text(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("error: ") && err.contains("Chromium didn't start"),
+            "{err}"
+        );
+        assert!(!out.exists(), "{err}");
+    }
     std::fs::remove_dir_all(&d).ok();
 }
 

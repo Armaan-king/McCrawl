@@ -209,6 +209,7 @@ fn report_carries_every_count() {
     (t.retries, t.redirects, t.non_html, t.robots_fetches) = (3, 4, 5, 6);
     t.idle_slot = ms(1500);
     (t.outages, t.outage, t.excused) = (2, ms(2500), 14);
+    (t.rendered, t.bot_checks) = (15, 16);
     let f = FrontierStats {
         hosts: 7,
         dead_hosts: 1,
@@ -243,10 +244,12 @@ fn report_carries_every_count() {
     );
     assert_eq!(r.idle_slot_secs, 1.5);
     assert_eq!((r.outages, r.outage_secs, r.excused), (2, 2.5, 14));
+    assert_eq!((r.rendered, r.bot_checks), (15, 16));
     assert!(r.cpu_secs.is_some() && r.peak_rss_mb.is_some());
 
     let j = serde_json::to_value(&r).unwrap();
     let want = [
+        "bot_checks",
         "bytes",
         "cpu_secs",
         "errors",
@@ -262,6 +265,7 @@ fn report_carries_every_count() {
         "pages_per_sec",
         "peak_rss_mb",
         "redirects",
+        "rendered",
         "retries",
         "robots_fetches",
         "status",
@@ -411,6 +415,7 @@ fn totals_of_several_workers_add_up_to_one_report() {
         }
         (t.retries, t.redirects, t.non_html) = (n, 2 * n, 3 * n);
         (t.robots_fetches, t.outages, t.excused) = (4 * n, 5 * n, 6 * n);
+        (t.rendered, t.bot_checks) = (14 * n, 15 * n);
         (t.idle_slot, t.outage) = (ms(100 * n), ms(200 * n));
         let k = n as usize;
         let frontier = FrontierStats {
@@ -448,6 +453,7 @@ fn totals_of_several_workers_add_up_to_one_report() {
     );
     assert_eq!((r.retries, r.redirects, r.non_html), (3, 6, 9));
     assert_eq!((r.robots_fetches, r.outages, r.excused), (12, 15, 18));
+    assert_eq!((r.rendered, r.bot_checks), (42, 45));
     assert!((r.idle_slot_secs - 0.3).abs() < 1e-9 && (r.outage_secs - 0.6).abs() < 1e-9);
     // Exact percentiles over everyone's pages; the two ran side by side, so the longest time.
     assert_eq!((r.latency_p50_ms, r.latency_p99_ms), (3, 100));

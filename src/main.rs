@@ -64,7 +64,7 @@ struct CrawlArgs {
     #[arg(long, value_name = "DIR", conflicts_with_all = [
         "seeds", "contact", "out", "budget", "concurrency", "per_host_cap", "min_delay_ms",
         "max_rate", "workers", "save_every_ms", "guesser", "breadth_first",
-        "explore",
+        "explore", "render", "render_tabs",
     ])]
     resume: Option<PathBuf>,
     /// Output directory, which must not hold an earlier crawl [default: ~/mccrawl-data/run-<unix time>]
@@ -104,6 +104,14 @@ struct CrawlArgs {
     /// 0.1 is one in ten. They have priority 1 in pages.jsonl
     #[arg(long, value_name = "SHARE", default_value_t = 0.0, value_parser = share)]
     explore: f64,
+    /// Open pages that need JavaScript in headless Chromium, which must be installed. Each costs
+    /// one more fetch of the budget
+    #[arg(long)]
+    render: bool,
+    /// Browser tabs open at once with --render, each roughly 100 to 300 MB of memory
+    #[arg(long, value_name = "N", default_value_t = 4, requires = "render",
+          value_parser = value_parser!(u32).range(1..=64))]
+    render_tabs: u32,
 }
 
 // -----------------------------------------------------------------------------
@@ -256,7 +264,12 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
         } else {
             "breadth-first"
         })
-        + &explore_fact(&k, cfg.explore);
+        + &explore_fact(&k, cfg.explore)
+        + &(if cfg.render > 0 {
+            k.label(" · rendering")
+        } else {
+            String::new()
+        });
     banner(
         &k,
         "crawl",
@@ -333,6 +346,7 @@ fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
         user_agent,
         guesser,
         explore: a.explore,
+        render: if a.render { a.render_tabs as usize } else { 0 },
         ..CrawlConfig::new(seeds, out)
     })
 }
