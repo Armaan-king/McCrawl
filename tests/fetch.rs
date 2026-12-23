@@ -698,6 +698,48 @@ async fn a_tls_handshake_failure_counts_as_connect() {
 }
 
 #[tokio::test]
+async fn a_connection_closed_before_a_whole_answer_head_counts_as_no_answer() {
+    // Hung up on at once, after the request, and halfway through the status line.
+    for (read, reply) in [
+        (false, &b""[..]),
+        (true, b""),
+        (true, b"HTTP/1.1 200 OK\r\ncontent-"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            if read {
+                let _ = sock.read(&mut [0; 4096]).await;
+            }
+            let _ = sock.write_all(reply).await;
+        });
+        let e = fetcher().fetch_page(&url).await.unwrap_err();
+        assert!(
+            matches!(e, FetchError::Connect(_)) && e.retryable(),
+            "{read} {reply:?}: {e:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_connection_reset_once_the_body_has_begun_is_a_broken_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let _ = sock.read(&mut [0; 4096]).await;
+        let head = b"HTTP/1.1 200 OK\r\ncontent-type: text/html\r\ncontent-length: 100\r\n\r\n0123";
+        sock.write_all(head).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // Reset, not closed: no linger.
+        sock.set_zero_linger().unwrap();
+    });
+    let e = fetcher().fetch_page(&url).await.unwrap_err();
+    assert!(matches!(e, FetchError::Other(_)) && !e.retryable(), "{e:?}");
+}
+
+#[tokio::test]
 async fn broken_responses_are_other_and_not_retried() {
     for reply in [
         b"hello, not http\r\n\r\n".to_vec(),

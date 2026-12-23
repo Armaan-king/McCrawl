@@ -14,6 +14,8 @@ flate2 = { version = "1.1.11", features = ["zlib-rs"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
 libc = "0.2.191"
 lol_html = "3.0.3"
+# Already reqwest's; named to tell a connection closed before any answer (`fetch.rs`).
+hyper = { version = "1.13", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "zstd", "hickory-dns"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 serde_json = "1.0.154"

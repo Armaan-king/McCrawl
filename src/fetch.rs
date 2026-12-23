@@ -105,12 +105,27 @@ impl From<reqwest::Error> for FetchError {
             msg.push_str(&c.to_string());
             cause = c.source();
         }
-        if e.is_connect() {
+        if e.is_connect() || closed_before_answer(&e) {
             Self::Connect(msg)
         } else {
             Self::Other(msg)
         }
     }
+}
+
+/// The connection was closed or reset before a whole response head came: no answer, as with a
+/// refused connection (a network dropping out can look like this). Not once the body has begun.
+fn closed_before_answer(e: &reqwest::Error) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset};
+    e.is_request()
+        && std::iter::successors(e.source(), |&c| c.source()).any(|c| {
+            let incomplete = c.downcast_ref::<hyper::Error>();
+            let io = c.downcast_ref::<std::io::Error>();
+            incomplete.is_some_and(hyper::Error::is_incomplete_message)
+                || io.is_some_and(|io| {
+                    matches!(io.kind(), ConnectionReset | ConnectionAborted | BrokenPipe)
+                })
+        })
 }
 
 // -----------------------------------------------------------------------------
