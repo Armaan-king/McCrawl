@@ -4,6 +4,7 @@
 //! searches, so every page can be looked at in the parse pool.
 
 use std::path::PathBuf;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -13,8 +14,13 @@ use chromiumoxide::cdp::browser_protocol::fetch::{
 };
 use chromiumoxide::cdp::browser_protocol::network::{ErrorReason, ResourceType};
 use chromiumoxide::cdp::browser_protocol::target::CloseTargetParams;
-use chromiumoxide::{Browser, BrowserConfig, Page};
+use chromiumoxide::detection::{DetectionOptions, default_executable};
+use chromiumoxide::handler::HandlerConfig;
+use chromiumoxide::handler::viewport::Viewport;
+use chromiumoxide::{Browser, Page};
 use futures_util::StreamExt;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
@@ -222,11 +228,15 @@ const QUIET: Duration = Duration::from_secs(1);
 const POLL: Duration = Duration::from_millis(100);
 /// Opening or closing a tab, reading the page, asking the browser whether it still answers.
 const STEP: Duration = Duration::from_secs(5);
+/// Chromium starting up.
+const LAUNCH: Duration = Duration::from_secs(20);
 /// Chromium's cache, per browser (it lives in the temp folder, often memory).
 const CACHE_BYTES: u32 = 64 << 20;
 
-/// What chromiumoxide gives Chromium by default (0.9.1), less `disable-popup-blocking`.
-const SWITCHES: [&str; 21] = [
+/// Chromium's switches: chromiumoxide's defaults (0.9.1) less `disable-popup-blocking` (pop-ups
+/// would be tabs nobody closes), and with no automatic https:// upgrade (open the address the crawler
+/// downloaded).
+const SWITCHES: [&str; 28] = [
     "disable-background-networking",
     "disable-background-timer-throttling",
     "disable-backgrounding-occluded-windows",
@@ -249,6 +259,14 @@ const SWITCHES: [&str; 21] = [
     "use-mock-keychain",
     "enable-blink-features=IdleDetection",
     "lang=en_US",
+    "enable-features=NetworkService,NetworkServiceInProcess",
+    "disable-features=TranslateUI,HttpsUpgrades,HttpsFirstBalancedModeAutoEnable",
+    "headless",
+    "hide-scrollbars",
+    "mute-audio",
+    "disable-extensions",
+    // Chromium picks a free port and says which.
+    "remote-debugging-port=0",
 ];
 
 /// A finished page: its address (a script may have moved on to another) and its HTML.
@@ -272,24 +290,34 @@ struct Live {
     browser: Browser,
     /// Reads what the browser says; nothing happens in it without this.
     events: JoinHandle<()>,
-    /// Its own profile folder, so two browsers never share one.
-    dir: PathBuf,
+    /// Held for what dropping it does.
+    _chromium: Chromium,
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
         self.events.abort();
-        if let Some(child) = self.browser.get_mut_child() {
-            let child = child.as_mut_inner();
-            let _ = child.start_kill();
-            for _ in 0..100 {
-                if !matches!(child.try_wait(), Ok(None)) {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The Chromium process, in a process group of its own with its helpers, and its profile folder.
+struct Chromium {
+    child: Child,
+    pid: u32,
+    /// Its own, so two browsers never share one.
+    dir: PathBuf,
+}
+
+impl Drop for Chromium {
+    fn drop(&mut self) {
+        // The browser and every helper at once, so none writes to the folder afterwards.
+        unsafe { libc::kill(-(self.pid as i32), libc::SIGKILL) };
+        for _ in 0..100 {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                break;
             }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        // Chromium's other processes go on writing to the folder for a moment after it has stopped.
         for _ in 0..50 {
             if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
                 break;
@@ -347,40 +375,82 @@ async fn launch(user_agent: &str) -> Result<Live, String> {
     static LAUNCHES: AtomicU64 = AtomicU64::new(0);
     let n = LAUNCHES.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("mccrawl-chromium-{}-{n}", std::process::id()));
-    let config = BrowserConfig::builder()
-        .user_data_dir(&dir)
-        // Bad certificates are refused, as the crawler's downloads refuse them.
-        .respect_https_errors()
-        // Open the address the crawler downloaded, not an https:// one Chromium would try first.
-        .disable_https_first()
-        // chromiumoxide's switches, but with the pop-up blocker on: pop-ups would be tabs nobody closes.
-        .disable_default_args()
-        .args(SWITCHES)
-        .args([
-            (
-                "enable-features",
-                &["NetworkService", "NetworkServiceInProcess"][..],
-            ),
-            ("disable-features", &["TranslateUI"]),
-        ])
-        .arg(("user-agent", user_agent))
-        .arg(("disk-cache-size", CACHE_BYTES.to_string().as_str()))
-        .build()
-        .map_err(|e| {
-            format!(
-                "{e}: rendering needs Chromium; install it (for example `sudo pacman -S chromium`) \
-                 or set CHROME to its path"
-            )
-        })?;
-    let (browser, mut handler) = Browser::launch(config)
-        .await
+    let program = default_executable(DetectionOptions::default()).map_err(|e| {
+        format!(
+            "{e}: rendering needs Chromium; install it (for example `sudo pacman -S chromium`) \
+             or set CHROME to its path"
+        )
+    })?;
+    let mut command = Command::new(program);
+    command
+        .args(SWITCHES.map(|s| format!("--{s}")))
+        .arg(format!("--user-agent={user_agent}"))
+        .arg(format!("--disk-cache-size={CACHE_BYTES}"))
+        .arg(format!("--user-data-dir={}", dir.display()))
+        // Its crash reports in its own folder, not in the user's Chromium's.
+        .env("BREAKPAD_DUMP_LOCATION", dir.join("crash"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let parent = std::process::id();
+    // Linux kills it the moment the thread that started it ends, so a McCrawl killed any way at all
+    // (even SIGKILL, or out of memory) takes it along. That thread is one of the runtime's, which live
+    // as long as McCrawl; were it another, a render would fail and the browser be replaced.
+    unsafe {
+        command.pre_exec(move || {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+            // McCrawl went before that took hold.
+            if libc::getppid() as u32 != parent {
+                libc::_exit(1);
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
+        .spawn()
         .map_err(|e| format!("Chromium didn't start: {e}"))?;
+    let pid = child.id().expect("not waited for");
+    let stderr = child.stderr.take().expect("piped");
+    // From here on, an error drops it: the process stops and the folder goes.
+    let chromium = Chromium { child, pid, dir };
+    // It says where it listens ("DevTools listening on ws://...") on its error output.
+    let mut lines = BufReader::new(stderr).lines();
+    let mut said = Vec::new();
+    let found = timeout(LAUNCH, async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some((_, ws)) = line.rsplit_once("listening on ")
+                && ws.starts_with("ws")
+            {
+                return Some(ws.trim().to_owned());
+            }
+            said.push(line);
+        }
+        None
+    })
+    .await;
+    let Ok(Some(ws)) = found else {
+        let last = said.split_off(said.len().saturating_sub(3)).join(" / ");
+        return Err(format!("Chromium didn't start: {last}"));
+    };
+    // The rest of what it says is read and dropped, so it never waits on a full pipe.
+    let mut rest = lines.into_inner();
+    tokio::spawn(async move { tokio::io::copy(&mut rest, &mut tokio::io::sink()).await });
+    let config = HandlerConfig {
+        // Bad certificates are refused, as the crawler's downloads refuse them.
+        ignore_https_errors: false,
+        viewport: Some(Viewport::default()),
+        ..HandlerConfig::default()
+    };
+    let (browser, mut handler) = Browser::connect_with_config(ws, config)
+        .await
+        .map_err(|e| format!("couldn't reach Chromium: {e}"))?;
     // An error means the connection to the browser is gone; render notices and replaces it.
     let events = tokio::spawn(async move { while let Some(Ok(())) = handler.next().await {} });
     Ok(Live {
         browser,
         events,
-        dir,
+        _chromium: chromium,
     })
 }
 

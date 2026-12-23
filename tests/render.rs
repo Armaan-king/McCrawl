@@ -249,6 +249,10 @@ async fn answer(State(seen): State<Arc<Seen>>, req: Request) -> Response {
             addEventListener("load", () => setTimeout(() => location.href = "/target", 300))</script>"#,
         ),
         "/target" => html("<p>The page the script led to</p>"),
+        "/size" => html(
+            r#"<p id="size"></p><script>
+            document.getElementById("size").textContent = innerWidth + " by " + innerHeight</script>"#,
+        ),
         "/hang" => html("<p>Stuck</p><script>while (true) {}</script>"),
         "/talker" => html(
             r#"<p>Talks to the site</p><script>setInterval(() => fetch("/ping"), 50)</script>"#,
@@ -471,6 +475,9 @@ async fn a_browser_that_crashes_is_replaced_and_none_leaves_anything_behind() {
     drop(renderer);
     assert_eq!(our_folders(), 0);
     assert_eq!(kill_our_browsers(), 0);
+    // Its helpers went with it, at once.
+    let ours = format!("mccrawl-chromium-{}-", std::process::id());
+    assert_eq!(processes_with(&ours), Vec::<i32>::new());
 }
 
 /// Chromium profile folders this program made and left.
@@ -528,4 +535,87 @@ async fn a_pop_up_never_opens() {
         .unwrap();
     assert!(page.html.contains("Opens a pop-up"));
     assert_eq!(paths(&seen), ["/opener"]);
+}
+
+/// Run in a child process by `chromium_dies_with_the_program_that_started_it`.
+#[tokio::test]
+#[ignore = "run by chromium_dies_with_the_program_that_started_it"]
+async fn hold_a_browser() {
+    if std::env::var_os("MCCRAWL_HOLD_BROWSER").is_none() {
+        return;
+    }
+    let _renderer = browser(1, LIMIT).await;
+    println!("browser ready");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+}
+
+/// Processes whose command line holds `needle`.
+fn processes_with(needle: &str) -> Vec<i32> {
+    std::fs::read_dir("/proc")
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<i32>().ok())
+        .filter(|pid| {
+            std::fs::read(format!("/proc/{pid}/cmdline"))
+                .is_ok_and(|c| String::from_utf8_lossy(&c).contains(needle))
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn chromium_dies_with_the_program_that_started_it() {
+    use std::io::BufRead;
+    // Not while the crash test kills this program's children: this one's would be among them.
+    let _shared = shared().await;
+    let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["hold_a_browser", "--exact", "--ignored", "--nocapture"])
+        .env("MCCRAWL_HOLD_BROWSER", "1")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let folder = std::env::temp_dir().join(format!("mccrawl-chromium-{}-0", holder.id()));
+    let lines = std::io::BufReader::new(holder.stdout.take().unwrap()).lines();
+    assert!(
+        lines.map_while(Result::ok).any(|l| l == "browser ready"),
+        "the browser never started"
+    );
+    let theirs = format!("--user-data-dir={}", folder.display());
+    assert!(
+        processes_with(&theirs).len() >= 3,
+        "Chromium and its helpers run"
+    );
+    // Its crash reports would go to its own folder, not the user's Chromium's.
+    let reports = format!("--database={}", folder.join("crash").display());
+    assert!(
+        !processes_with(&reports).is_empty(),
+        "crash reports elsewhere"
+    );
+    // Killed so hard it can clean up nothing.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let killed = Instant::now();
+    while !processes_with(&theirs).is_empty() {
+        assert!(
+            killed.elapsed() < Duration::from_secs(5),
+            "{:?} outlived it",
+            processes_with(&theirs)
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // Its folder is left: nothing ran to remove it.
+    assert!(folder.exists());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+#[tokio::test]
+async fn pages_are_shown_at_800_by_600() {
+    let _shared = shared().await;
+    let (addr, _) = site().await;
+    let page = browser(1, LIMIT)
+        .await
+        .render(&at(addr, "/size"))
+        .await
+        .unwrap();
+    assert!(page.html.contains("800 by 600"), "{}", page.html);
 }
