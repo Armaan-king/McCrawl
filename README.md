@@ -258,6 +258,25 @@ The link guesser scores every link before it is fetched, from its text and its U
 
 **Taught again from its own crawls.** A crawl with `--explore 0.1` (one fetch in ten for a link picked at random) cost nothing measurable: 58.1 good pages per 100 fetches against 58.2. The guesser was then trained again on the old crawls plus two of its own (deep pages, and the random picks it would not have chosen). From the new seeds again, 30,000 fetches: **63.8** good pages per 100 fetches instead of 58.0 (19,136 against 17,386), on 1,762 sites instead of 1,569. That crawl ran slower, as the sites, crawled for the third time that day, answered more slowly and more often asked it to wait.
 
+### Pages that need JavaScript
+
+With `--render`, a page that stays empty until its script runs is opened again in headless Chromium. From the 93 new seeds, 30,000 fetches, with the link guesser, on 24 December, against the same crawl without rendering two days earlier:
+
+| | Without rendering | With `--render` |
+|---|---:|---:|
+| Good pages per 100 fetches | 63.8 | 63.8 |
+| Good pages | 19,116 | 19,112 |
+| Sites with a good page | 1,761 | 1,754 |
+| Pages rendered | 0 | 165 (3 more turned the browser away) |
+| Good pages from renders | 0 | 63 |
+| Bot checks met | not counted | 179 (162 of them 403s) |
+
+- **It costs nothing you can see.** A render is one more fetch, and 165 of them didn't move the harvest. On the fake web, with rendering off, the speed is the same as before (12,931 and 12,891 pages a second, four runs each).
+- **It reaches pages that were empty before.** The 63 good pages would have been empty shells: Angular's and Material's docs, Apple's developer pages, go.dev, RxJS. Of the 165, 68 were still short, copies or not English.
+- **Shells are rare.** 168 of the 24,220 pages saved needed the browser (about 1 in 140), on 67 sites.
+- **Bot checks are left alone.** Most were 403s, on sites such as cloudflare.com, medium.com and stackoverflow.com, which then waited longer, and were dropped after five in a row.
+- The crawl took 5 minutes 17 seconds against 13 minutes 33, because the sites answered much faster that day (median 0.73 s against 2.2 s), not because of rendering.
+
 ## Using it
 
 Build once, with `cargo build --release`; the program is `mccrawl`.
@@ -320,7 +339,7 @@ flowchart LR
     SP1["1 · Core crawler<br/>fast and polite<br/>(done)"]:::done
     SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(done)"]:::done
     SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages<br/>(done)"]:::done
-    SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser"]
+    SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser<br/>(done)"]:::done
     SP5["5 · Search<br/>rate page quality, search<br/>the crawl by meaning"]
     SP1 --> SP2 --> SP3 --> SP4 --> SP5
 
