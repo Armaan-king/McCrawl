@@ -21,6 +21,8 @@ texting_robots = "0.2.2"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "time", "sync", "signal", "io-util", "process"] }
 url = { version = "2.5.8", features = ["serde"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+chromiumoxide = "=0.9.1"
+futures-util = { version = "0.3.34", default-features = false }
 
 [profile.release]
 lto = "fat"
