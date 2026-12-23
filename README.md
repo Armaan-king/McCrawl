@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** parts 1 (the core crawler) and 2 (scaling out) are done: a crawl can be [split between processes](#splitting-a-crawl-between-processes) and [stopped or killed and resumed](#saving-and-resuming), and its to-do list lives on disk. Resuming is tested on the fake web, not yet on the real one. Next is part 3, choosing which links to follow. 227 tests. Results are [below](#results).
+> **Status:** parts 1 to 4 are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), and [pages that need JavaScript](#pages-that-need-javascript). Part 5, [searching a crawl](#searching-a-crawl), is being built. 286 tests. Results are [below](#results).
 
 ## How it works
 
@@ -277,6 +277,20 @@ With `--render`, a page that stays empty until its script runs is opened again i
 - **Bot checks are left alone.** Most were 403s, on sites such as cloudflare.com, medium.com and stackoverflow.com, which then waited longer, and were dropped after five in a row.
 - The crawl took 5 minutes 17 seconds against 13 minutes 33, because the sites answered much faster that day (median 0.73 s against 2.2 s), not because of rendering.
 
+### Searching a crawl
+
+`ml/search.py` makes a search index from judged crawls and answers questions from it. It finds pages two ways and mixes the two lists: by **meaning** (each page becomes a vector, with the model inside the judge, so "servers agreeing on a leader" finds Raft) and by **keywords** (SQLite's full-text search, so `EADDRINUSE` finds the pages that say it). The 24 December crawl with `--render`, 22,042 pages, took 2 minutes 15 seconds to index on the laptop's GPU; a search takes about 4 seconds, most of it loading the model.
+
+| | Meaning | Keywords | Both (the default) |
+|---|---:|---:|---:|
+| Questions about ideas (30): relevant pages in the top 5 | 40% | 29% | **41%** |
+| Exact names (6, such as `EADDRINUSE`): pages in the top 5 that contain the name | 13% | 100% | **70%** |
+
+- **Relevant** means a page would help someone who asked, not one that only shares a word. Claude rated each page without knowing which method found it. 10 of the 30 questions were written after a first round, to check a change, which made no difference and was taken out.
+- **Mixing both is the safe choice.** Meaning alone is as good on questions about ideas, but misses exact names.
+- **A crawl can't answer what it didn't fetch.** For 7 of the 30 questions, such as "what is a bloom filter" or "what is a CRDT", no method found a relevant page, and for 4 of them the crawl doesn't seem to have one. It did have a page on WASI threads that "WebAssembly outside the browser" should have found.
+- **The judge's quality only breaks ties.** Mixing the two lists keeps their ranks, not how well each page matched, so weighing quality in let a good page that barely matched overtake the only right answer.
+
 ## Using it
 
 Build once, with `cargo build --release`; the program is `mccrawl`.
@@ -318,6 +332,12 @@ mccrawl bench --mode raw --workers 1,2,4,8 --concurrency 256
 
 # Check a crawl's web archive with an independent library
 uv run --with warcio python tests/warc_check.py ~/mccrawl-data/run-<id>
+
+# Search crawls: judge them first (see ml/harvest.py), then make the index (in ~/mccrawl-data/search;
+# a page in several crawls is kept once, from the last), then ask
+.venv/bin/python ml/search.py index ~/mccrawl-data/run-<id> ~/mccrawl-data/run-<other-id>
+.venv/bin/python ml/search.py query "how does Raft elect a leader"
+.venv/bin/python ml/search.py query "EADDRINUSE" -n 5 --by keywords    # or --by meaning
 ```
 
 A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fetch: title, text, links, fingerprints) and `report.json` (the numbers above) to `~/mccrawl-data/` unless `--out` says otherwise. Ctrl-C stops it gracefully, saves everything and prints the command that carries it on; a second Ctrl-C quits at once, back to the last save. `--theme mocha` switches the colors.
@@ -390,7 +410,7 @@ flowchart TD
 src/        the crawler's code, one file per box above
 tests/      the tests, one file per code file
 seeds/      the starting sites for the real crawl
-ml/         Python: scoring and rating saved pages (part 3, just started)
+ml/         Python: the judge, the link guesser, comparing crawls, and search
 ```
 
 ## Running the tests
