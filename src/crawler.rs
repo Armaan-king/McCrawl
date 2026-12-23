@@ -214,7 +214,7 @@ struct ParseJob {
 enum Html {
     /// The download. A shell comes back unread if it may be rendered.
     Download { may_render: bool },
-    /// The browser's version of the page; the download is archived.
+    /// The browser's version of the page, archived after the download.
     Rendered(String),
     /// The download, after rendering it failed with this error.
     RenderFailed(String),
@@ -1306,6 +1306,10 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
             http_head: resp.http_head,
             body: resp.body,
             truncated: resp.truncated,
+            rendered: match html {
+                Html::Rendered(page) => Some(page),
+                _ => None,
+            },
         },
     );
     let _ = reply.send(Answer::Page(Box::new(Output {

@@ -34,6 +34,7 @@ fn payload(body: &[u8], truncated: bool) -> WarcPayload {
         http_head: http_head.into_bytes(),
         body: body.to_vec(),
         truncated,
+        rendered: None,
     }
 }
 
@@ -284,6 +285,7 @@ fn rotates_files_and_each_record_is_a_gzip_member() {
         http_head: b"HTTP/1.1 200 OK\r\n\r\n".to_vec(),
         body: b"x".to_vec(),
         truncated: false,
+        rendered: None,
     };
     w.write_response("http://a.com/", 0, &p).unwrap();
     w.write_response("http://a.com/2", 0, &p).unwrap();
@@ -306,6 +308,61 @@ fn rotates_files_and_each_record_is_a_gzip_member() {
         assert_eq!(recs[1].get("WARC-Type"), Some("response"));
         assert_eq!(recs[1].get("WARC-Target-URI"), Some(url));
     }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_rendered_page_is_archived_after_its_response_as_a_conversion_that_refers_to_it() {
+    let dir = mkdir("conversion");
+    let mut w = WarcWriter::create(&dir, 1).unwrap(); // rotate after every write
+    let html = "<html><body><p>é, written by a script</p></body></html>";
+    let p = WarcPayload {
+        rendered: Some(html.into()),
+        ..payload(br#"<div id="root"></div>"#, false)
+    };
+    w.write_response("http://a.com/", 7, &p).unwrap();
+    w.write_response("http://a.com/2", 7, &payload(b"x", false))
+        .unwrap();
+    w.flush().unwrap();
+    let names = warc_files(&dir);
+    assert_eq!(names, ["crawl-00000.warc.gz", "crawl-00001.warc.gz"]);
+    // The pair shares a file, though the writer rotates after every write.
+    let recs = read_warc(&dir.join(&names[0]));
+    assert_eq!(recs.len(), 3);
+    let (response, conversion) = (&recs[1], &recs[2]);
+    assert_eq!(
+        conversion.names(),
+        [
+            "WARC-Type",
+            "WARC-Record-ID",
+            "WARC-Date",
+            "WARC-Target-URI",
+            "WARC-Refers-To",
+            "Content-Type",
+            "Content-Length"
+        ]
+    );
+    assert_eq!(conversion.get("WARC-Type"), Some("conversion"));
+    assert_eq!(conversion.get("WARC-Target-URI"), Some("http://a.com/"));
+    assert_eq!(
+        conversion.get("WARC-Refers-To"),
+        response.get("WARC-Record-ID")
+    );
+    assert_ne!(
+        conversion.get("WARC-Record-ID"),
+        response.get("WARC-Record-ID")
+    );
+    assert_eq!(conversion.get("WARC-Date"), response.get("WARC-Date"));
+    assert_eq!(
+        conversion.get("Content-Type"),
+        Some("text/html; charset=utf-8")
+    );
+    assert_eq!(conversion.block, html.as_bytes());
+    assert!(response.block.ends_with(br#"<div id="root"></div>"#));
+    // A page that wasn't rendered has none.
+    let recs = read_warc(&dir.join(&names[1]));
+    let kinds: Vec<_> = recs.iter().map(|r| r.get("WARC-Type").unwrap()).collect();
+    assert_eq!(kinds, ["warcinfo", "response"]);
     std::fs::remove_dir_all(&dir).ok();
 }
 

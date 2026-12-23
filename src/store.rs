@@ -69,11 +69,16 @@ pub struct WarcPayload {
     pub http_head: Vec<u8>,
     pub body: Vec<u8>,
     pub truncated: bool,
+    /// The browser's version of the page, if it was rendered: archived right after the response,
+    /// as a `conversion` record that refers to it.
+    pub rendered: Option<String>,
 }
 
 // -----------------------------------------------------------------------------
 
-/// A `response` record compressed as one gzip member, ready to append to a WARC file.
+/// A `response` record compressed as one gzip member (and its `conversion` as another, if the page
+/// was rendered), ready to append to a WARC file. The two are appended together, so they share a
+/// file.
 pub struct WarcRecord(Vec<u8>);
 
 pub struct StoreMsg {
@@ -132,7 +137,7 @@ impl StoreMsg {
 #[derive(Serialize, Deserialize, Default, Debug, Clone)]
 pub struct StoreSummary {
     pub records: u64,
-    /// `response` records; each file's `warcinfo` is not counted.
+    /// `response` records; each file's `warcinfo` and the `conversion` records are not counted.
     pub warc_records: u64,
     pub warc_files: u32,
     pub exact_dups: u64,
@@ -248,20 +253,35 @@ fn gzip(parts: &[&[u8]]) -> Vec<u8> {
 
 // -----------------------------------------------------------------------------
 
-/// The `response` record of `url`, compressed.
+/// The `response` record of `url`, compressed, then its `conversion` if it was rendered.
 fn response(url: &str, unix_secs: u64, p: &WarcPayload) -> WarcRecord {
     let truncated = [("WARC-Truncated", "length".to_owned())];
     let extra: &[(&str, String)] = if p.truncated { &truncated } else { &[] };
+    let (date, id) = (iso8601(unix_secs), record_id());
     let header = warc_header(
         "response",
         Some(url),
-        &iso8601(unix_secs),
+        &date,
         "application/http;msgtype=response",
         extra,
         p.http_head.len() + p.body.len(),
-        &record_id(),
+        &id,
     );
-    WarcRecord(gzip(&[&header, &p.http_head, &p.body, b"\r\n\r\n"]))
+    let mut bytes = gzip(&[&header, &p.http_head, &p.body, b"\r\n\r\n"]);
+    if let Some(html) = &p.rendered {
+        let refers = [("WARC-Refers-To", id)];
+        let rec = warc_record(
+            "conversion",
+            Some(url),
+            &date,
+            "text/html; charset=utf-8",
+            &refers,
+            html.as_bytes(),
+            &record_id(),
+        );
+        bytes.extend(gzip(&[&rec]));
+    }
+    WarcRecord(bytes)
 }
 
 // -----------------------------------------------------------------------------

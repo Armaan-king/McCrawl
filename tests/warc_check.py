@@ -4,12 +4,15 @@
 
 Each DIR is one crawl's output (crawl-*.warc.gz, pages.jsonl, report.json). For each:
 - the WARC files are numbered from 0 with no gaps, and every one parses with warcio;
-- each file starts with a warcinfo record naming the file; every other record is a response;
+- each file starts with a warcinfo record naming the file; every other record is a response or,
+  for a rendered page, a conversion (the browser's HTML, text/html; charset=utf-8) that refers to
+  the response of the same URL before it;
 - every record has a well-formed record ID, used once, and a WARC date;
 - each response has a target URI, the application/http type, an HTTP status line, and an
   HTTP Content-Length equal to its stored body; WARC-Truncated is "length" or absent;
 - the responses are exactly the archived rows of pages.jsonl (those with a simhash), with the
-  same status and truncation, and no URL is archived twice;
+  same status and truncation, and no URL is archived twice; the conversions are exactly the rows
+  with "rendered": true;
 - report.json's store counts match what is on disk.
 Prints an OK line per directory, or FAIL and the first problem, and then exits with 1.
 """
@@ -36,28 +39,29 @@ def need(ok, problem):
 
 
 def read_warcs(files):
-    """{url: (status, truncated)} for every response, after checking each record."""
-    ids, responses = set(), {}
+    """{url: (status, truncated)} for every response, and the URLs with a conversion, after checking
+    each record."""
+    ids, responses, converted = {}, {}, set()
     for f in files:
         with f.open("rb") as stream:
             n = -1
             try:
                 for n, rec in enumerate(ArchiveIterator(stream)):
-                    read_record(f, n, rec, ids, responses)
+                    read_record(f, n, rec, ids, responses, converted)
             except Bad:
                 raise
             except Exception as e:  # warcio itself refusing the file
                 raise Bad(f"{f.name}: warcio can't read the record after #{n}: {type(e).__name__}: {e}") from e
-    return responses
+    return responses, converted
 
 
-def read_record(f, n, rec, ids, responses):
-    """Checks one record, adding a response to `responses`."""
+def read_record(f, n, rec, ids, responses, converted):
+    """Checks one record, adding a response to `responses` and a conversion's URL to `converted`."""
     h, where = rec.rec_headers, f"{f.name} record {n}"
     rid = h.get_header("WARC-Record-ID") or ""
     need(RECORD_ID.fullmatch(rid), f"{where}: bad WARC-Record-ID {rid!r}")
     need(rid not in ids, f"{where}: record ID {rid} used twice")
-    ids.add(rid)
+    ids[rid] = (rec.rec_type, h.get_header("WARC-Target-URI"))
     need(DATE.fullmatch(h.get_header("WARC-Date") or ""), f"{where}: bad WARC-Date")
     if n == 0:
         need(rec.rec_type == "warcinfo", f"{where}: starts with {rec.rec_type}, not warcinfo")
@@ -66,10 +70,19 @@ def read_record(f, n, rec, ids, responses):
         info = rec.content_stream().read().decode()
         need("software: McCrawl/" in info, f"{where}: warcinfo has no software field")
         return
-    need(rec.rec_type == "response", f"{where}: a {rec.rec_type} record after the warcinfo")
+    need(rec.rec_type in ("response", "conversion"), f"{where}: a {rec.rec_type} record after the warcinfo")
     url = h.get_header("WARC-Target-URI")
     need(url, f"{where}: no WARC-Target-URI")
     where += f" ({url})"
+    if rec.rec_type == "conversion":
+        refers = h.get_header("WARC-Refers-To")
+        need(ids.get(refers) == ("response", url), f"{where}: the conversion refers to {refers!r}, not its response")
+        need(h.get_header("Content-Type") == "text/html; charset=utf-8",
+             f"{where}: Content-Type is {h.get_header('Content-Type')!r}")
+        rec.content_stream().read().decode("utf-8")
+        need(url not in converted, f"{where}: converted twice")
+        converted.add(url)
+        return
     need(h.get_header("Content-Type") == HTTP_RESPONSE, f"{where}: Content-Type is {h.get_header('Content-Type')!r}")
     need(rec.http_headers is not None, f"{where}: no HTTP response head")
     status = int(rec.http_headers.get_statuscode())
@@ -88,7 +101,7 @@ def check(out):
     names = [f.name for f in files]
     need(files, "no crawl-*.warc.gz files")
     need(names == [f"crawl-{i:05}.warc.gz" for i in range(len(files))], f"WARC files aren't numbered 0, 1, 2 …: {names}")
-    responses = read_warcs(files)
+    responses, converted = read_warcs(files)
 
     with (out / "pages.jsonl").open() as lines:
         rows = [json.loads(line) for line in lines]
@@ -99,6 +112,9 @@ def check(out):
     extra = sorted(responses.keys() - rows_by_url.keys())
     need(not missing, f"{len(missing)} archived rows have no WARC response, e.g. {missing[:3]}")
     need(not extra, f"{len(extra)} WARC responses have no pages.jsonl row, e.g. {extra[:3]}")
+    rendered = {r["url"] for r in archived if r.get("rendered")}
+    odd = sorted(converted ^ rendered)
+    need(not odd, f"{len(odd)} pages are rendered in pages.jsonl or the WARC files but not both, e.g. {odd[:3]}")
     differ = sorted(u for u in responses if responses[u] != rows_by_url[u])
     need(not differ, f"{len(differ)} responses differ from their rows (status, truncated), e.g. "
                      + ", ".join(f"{u}: WARC {responses[u]}, row {rows_by_url[u]}" for u in differ[:3]))
@@ -108,7 +124,8 @@ def check(out):
     reported = {k: store[k] for k in on_disk}
     need(reported == on_disk, f"report.json says {reported}, the files hold {on_disk}")
     truncated = sum(t for _, t in responses.values())
-    return f"{len(files)} WARC files, {len(responses)} responses ({truncated} truncated), {len(rows)} rows"
+    return (f"{len(files)} WARC files, {len(responses)} responses ({truncated} truncated, {len(converted)} rendered), "
+            f"{len(rows)} rows")
 
 
 def main(dirs):

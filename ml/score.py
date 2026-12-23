@@ -36,11 +36,13 @@ def saved_pages(crawls):
     for crawl in crawls:
         parts = sorted(crawl.glob("worker-*")) or [crawl]
         for part in parts:
-            rows = {}
+            rows, rendered = {}, set()
             for line in (part / "pages.jsonl").open():
                 r = json.loads(line)
                 if r["status"] == 200 and r["body_hash"] and r["url"] not in urls:
                     urls.add(r["url"])
+                    if r.get("rendered"):
+                        rendered.add(r["url"])
                     copy = r["near_dup"] or r["body_hash"] in bodies
                     bodies.add(r["body_hash"])
                     rows[r["url"]] = {k: r[k] for k in ("url", "host", "title")}
@@ -49,9 +51,12 @@ def saved_pages(crawls):
             for warc in sorted(part.glob("crawl-*.warc.gz")):
                 with warc.open("rb") as f:
                     for rec in ArchiveIterator(f):
-                        row = rows.pop(rec.rec_headers.get_header("WARC-Target-URI"), None)
-                        if row:
-                            yield row, rec.content_stream().read()
+                        url = rec.rec_headers.get_header("WARC-Target-URI")
+                        # A rendered page is read as the browser showed it: the record after its response.
+                        if rec.rec_type == ("conversion" if url in rendered else "response"):
+                            row = rows.pop(url, None)
+                            if row:
+                                yield row, rec.content_stream().read()
 
 
 def extract(html):

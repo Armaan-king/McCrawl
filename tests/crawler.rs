@@ -1750,10 +1750,12 @@ async fn a_shell_is_rendered_and_read_as_the_browser_shows_it() {
         assert_eq!(site.hits(HERE, path), n, "{path}");
     }
     assert!(rows.iter().all(|r| r["rendered"].is_boolean()));
-    // The download is what is archived.
+    // The download is archived, and after it, for /app and the twins, the browser's version.
     let warc = warc_text(&out);
     assert!(warc.contains(r#"<div id="root"></div><script>"#));
-    assert!(!warc.contains(r#"<div id="root"><p>"#));
+    assert!(warc.contains(r#"<div id="root"><p>Written by the script</p>"#));
+    assert_eq!(warc.matches("WARC-Type: conversion").count(), 3);
+    assert_eq!(r.store.warc_records, 8);
     assert_eq!(report_json(&out)["config"]["render"], 2);
     std::fs::remove_dir_all(&out).ok();
 }
