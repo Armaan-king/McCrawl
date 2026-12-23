@@ -221,6 +221,8 @@ async fn any_number_of_workers_fetches_every_page_exactly_once() {
                 (&part["config"]["worker"], &part["config"]["workers"]),
                 (&i.into(), &n.into())
             );
+            // No rendering, no browser.
+            assert_eq!(part["config"]["render"], 0);
             for key in ["pages", "bytes", "redirects", "robots_fetches"] {
                 *sum.entry(key).or_insert(0) += part[key].as_u64().unwrap();
             }
@@ -249,6 +251,7 @@ async fn budget_slots_and_rate_are_shared_out_evenly() {
         budget: 102,
         concurrency: 11,
         max_rate: Some(400.0),
+        render: 3,
         ..config(seeds, &out, &hosts, &site)
     };
     let r = crawl(cfg, 4, pending()).await.unwrap();
@@ -261,11 +264,14 @@ async fn budget_slots_and_rate_are_shared_out_evenly() {
     assert_eq!(part("budget"), [26, 26, 25, 25]);
     assert_eq!(part("concurrency"), [3, 3, 3, 2]);
     assert_eq!(part("max_rate"), [100.0; 4]);
+    // A browser each, with at least one tab.
+    assert_eq!(part("render"), [1; 4]);
     let whole = json(&out.join("report.json"));
     assert_eq!(
         (&whole["config"]["budget"], &whole["config"]["concurrency"]),
         (&102.into(), &11.into())
     );
+    assert_eq!(whole["config"]["render"], 3);
     std::fs::remove_dir_all(&out).ok();
 }
 

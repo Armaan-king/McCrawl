@@ -377,6 +377,11 @@ fn share(cfg: &CrawlConfig, index: usize, workers: usize) -> CrawlConfig {
         budget: part(cfg.budget),
         concurrency: part(cfg.concurrency as u64) as usize,
         max_rate: cfg.max_rate.map(|r| r / workers as f64),
+        // Each worker has a browser of its own, with at least one tab.
+        render: match cfg.render {
+            0 => 0,
+            tabs => (part(tabs as u64) as usize).max(1),
+        },
         progress: None,
         ..cfg.clone()
     }

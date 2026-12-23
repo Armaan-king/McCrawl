@@ -200,6 +200,7 @@ fn adaptive_delay_follows_response_time() {
     f.complete_page(h, Outcome::Ok { elapsed: ms(400) }, t0 + s(2));
     // 5 × 400 ms = 2 s, which beats the 1 s minimum
     assert!(matches!(f.next(t0 + s(2)), Next::WaitUntil(t) if t == t0 + s(4)));
+    assert_eq!(f.delay(h), s(2));
 }
 
 #[test]
@@ -218,6 +219,7 @@ fn rate_limit_backoff_doubles_halves_and_honors_retry_after() {
     };
     f.complete_page(h, limited(Some(s(30))), t);
     assert!(matches!(f.next(t), Next::WaitUntil(x) if x == t + s(30))); // backoff 2 → 2 s; Retry-After wins
+    assert_eq!(f.delay(h), s(2)); // Retry-After aside
     t += s(30);
     job(&mut f, t);
     f.complete_page(h, limited(None), t);

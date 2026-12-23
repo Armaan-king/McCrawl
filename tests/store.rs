@@ -813,6 +813,8 @@ fn rows_are_one_line_each_and_round_trip() {
         "noindex",
         "parent_url",
         "priority",
+        "render_error",
+        "rendered",
         "simhash",
         "status",
         "text",

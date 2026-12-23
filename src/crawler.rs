@@ -14,6 +14,7 @@ use crate::{
     journal::Journal,
     metrics::{Links, Progress, Report, Tally, Totals},
     parse::parse,
+    render::{self, Renderer, is_check, is_shell},
     robots::RobotsRules,
     shard::{Event, Mesh},
     store::{self, LinkOut, Mark, PageRecord, Store, StoreMsg, ToStore, WarcPayload},
@@ -39,7 +40,7 @@ use tokio::{
     net::TcpStream,
     sync::{mpsc, oneshot, watch},
     task::{JoinHandle, JoinSet},
-    time::{MissedTickBehavior, sleep_until},
+    time::{MissedTickBehavior, sleep, sleep_until},
 };
 use url::Url;
 
@@ -73,6 +74,8 @@ const MAX_OUTAGE_PAUSE: Duration = Duration::from_secs(30);
 const OUTAGE_GIVE_UP: u32 = 12;
 /// Hosts that answered lately, which a probe tries to connect to.
 const PROBE_HOSTS: usize = 8;
+/// The most browser tabs open at once (`render`): each can take 100 to 300 MB.
+const MAX_RENDER_TABS: usize = 64;
 
 /// Everything but `progress` can be saved and sent to another process.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -118,6 +121,10 @@ pub struct CrawlConfig {
     /// what the guesser misses. They have the priority `frontier::LOTTERY`. 0 for none.
     #[serde(default)]
     pub explore: f64,
+    /// Browser tabs for pages that are empty until their JavaScript runs (`render.rs`), at most 64.
+    /// 0 renders nothing, as older saves didn't.
+    #[serde(default)]
+    pub render: usize,
 }
 
 // -----------------------------------------------------------------------------
@@ -147,6 +154,7 @@ impl CrawlConfig {
             resume: false,
             guesser: None,
             explore: 0.0,
+            render: 0,
         }
     }
 }
@@ -184,6 +192,12 @@ struct Ctx {
     fetcher: Fetcher,
     robots_agent: String,
     parse_tx: mpsc::Sender<ParseJob>,
+    /// The browser, if rendering is on.
+    renderer: Option<Renderer>,
+    /// A rendered page is cut here too: a script can write any amount.
+    max_body: usize,
+    /// Where a fetch task asks the scheduler for one more of the budget, to render a page.
+    budget_tx: mpsc::UnboundedSender<oneshot::Sender<bool>>,
 }
 
 // -----------------------------------------------------------------------------
@@ -192,7 +206,25 @@ struct ParseJob {
     entry: UrlEntry,
     resp: FetchResponse,
     fetched_at: u64,
-    reply: oneshot::Sender<Output>,
+    html: Html,
+    reply: oneshot::Sender<Answer>,
+}
+
+/// What a parse job reads.
+enum Html {
+    /// The download. A shell comes back unread if it may be rendered.
+    Download { may_render: bool },
+    /// The browser's version of the page; the download is archived.
+    Rendered(String),
+    /// The download, after rendering it failed with this error.
+    RenderFailed(String),
+}
+
+/// What the parse pool answers.
+enum Answer {
+    Page(Box<Output>),
+    /// A shell to render: the download back, unread.
+    Shell(FetchResponse),
 }
 
 // -----------------------------------------------------------------------------
@@ -233,7 +265,19 @@ enum Done {
         result: Result<Meta, FetchError>,
         output: Box<Output>,
         started: u32,
+        /// It was given one more of the budget, for a render.
+        render: bool,
     },
+}
+
+impl Done {
+    /// The budget it held while it ran: one for a page, and one more if it was rendered.
+    fn budget(&self) -> u64 {
+        match self {
+            Done::Robots { .. } => 0,
+            Done::Page { render, .. } => 1 + u64::from(*render),
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -431,6 +475,11 @@ async fn crawl(
         )),
         None => None,
     };
+    // Started before anything is written too: without a browser the crawl stops here.
+    let renderer = match cfg.render {
+        0 => None,
+        tabs => Some(Renderer::start(tabs, &cfg.user_agent, render::LIMIT).await?),
+    };
     let (mut mesh, mut orders) = worker.map(|w| (w.mesh, w.orders)).unzip();
     if cfg.out_dir.join("worker-0").exists() {
         return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
@@ -496,14 +545,18 @@ async fn crawl(
                 .spawn(move || parse_worker(&jobs, guesser.as_deref()))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let (budget_tx, mut budget_rx) = mpsc::unbounded_channel();
     let ctx = Arc::new(Ctx {
         fetcher,
         robots_agent: cfg.robots_agent.clone(),
         parse_tx,
+        renderer,
+        max_body: cfg.max_body,
+        budget_tx,
     });
 
     let mut inflight = JoinSet::new();
-    // Page fetches in flight; each will use up one of the budget.
+    // The budget held by the page fetches in flight: one each, and one more for a render.
     let mut running = 0u64;
     let mut net = NetWatch::new(cfg.outage_pause, now);
     // A running probe of a network that is down.
@@ -572,11 +625,16 @@ async fn crawl(
             }
             match frontier.next(now) {
                 Next::Job(job) => {
+                    // A render of the page waits as long as the site's next fetch would.
+                    let wait = match &job {
+                        Job::Page { host, .. } => frontier.delay(*host),
+                        Job::Robots { .. } => Duration::ZERO,
+                    };
                     running += u64::from(matches!(job, Job::Page { .. }));
                     if let Some(rate) = cfg.max_rate {
                         next_start = next_start.max(now) + Duration::from_secs_f64(1.0 / rate);
                     }
-                    inflight.spawn(fetch(ctx.clone(), job, net.outages));
+                    inflight.spawn(fetch(ctx.clone(), job, net.outages, wait));
                 }
                 Next::WaitUntil(t) => {
                     wake = Some(t);
@@ -620,8 +678,7 @@ async fn crawl(
         tokio::select! {
             Some(done) = inflight.join_next() => match done {
                 Ok(done) => {
-                    let page = matches!(done, Done::Page { .. });
-                    running -= u64::from(page);
+                    running -= done.budget();
                     let output = on_done(done, &mut frontier, &mut net, &mut mesh, &mut tally, &mut spent);
                     // If the store thread has failed, its error is returned below.
                     if let Some(row) = output && store_tx.send(ToStore::Page(row)).await.is_err() {
@@ -635,6 +692,13 @@ async fn crawl(
                     break;
                 }
             },
+            // A render costs one more of the budget, given only if it has one left.
+            Some(ask) = budget_rx.recv() => {
+                let given = spent + running < cfg.budget;
+                if ask.send(given).is_ok() {
+                    running += u64::from(given);
+                }
+            }
             up = async { probe.as_mut().unwrap().await }, if probe.is_some() => {
                 probe = None;
                 net.probed(up.unwrap_or(false), Instant::now(), &mut tally);
@@ -819,6 +883,9 @@ pub(crate) fn validate(cfg: &CrawlConfig) -> Result<(), BoxError> {
     if !(0.0..=1.0).contains(&cfg.explore) {
         return Err("explore must be between 0 and 1".into());
     }
+    if cfg.render > MAX_RENDER_TABS {
+        return Err(format!("render must be at most {MAX_RENDER_TABS} tabs").into());
+    }
     Ok(())
 }
 
@@ -881,7 +948,7 @@ pub fn user_agent(contact: &str) -> Result<String, BoxError> {
 
 // -----------------------------------------------------------------------------
 
-async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32) -> Done {
+async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32, wait: Duration) -> Done {
     let (host, entry) = match job {
         Job::Robots { host, url } => {
             let result = ctx.fetcher.fetch_robots(&url).await.map(|r| {
@@ -899,6 +966,7 @@ async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32) -> Done {
     };
     let result = ctx.fetcher.fetch_page(&entry.url).await;
     let fetched_at = unix_ms();
+    let mut render = false;
     let (result, output) = match result {
         Ok(mut resp) => {
             let meta = Meta {
@@ -917,20 +985,32 @@ async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32) -> Done {
                 ..record(&entry, fetched_at)
             };
             let output = if resp.is_html && (200..300).contains(&resp.status) {
-                let (reply, parsed) = oneshot::channel();
-                let job = ParseJob {
-                    entry: entry.clone(),
-                    resp,
-                    fetched_at,
-                    reply,
-                };
-                // Backpressure: while the parse pool is behind, wait here, slot held.
-                let _ = ctx.parse_tx.send(job).await;
-                // No answer: the parser panicked on this page (the panic hook has logged it).
-                parsed.await.unwrap_or_else(|_| {
-                    let error = Some("the parser crashed on this page".into());
-                    row(PageRecord { error, ..plain })
-                })
+                let may_render = ctx.renderer.is_some();
+                let download = Html::Download { may_render };
+                let mut answer = read(&ctx, &entry, resp, fetched_at, download).await;
+                // Where the page's script sent the browser, if it left the page.
+                let mut moved = None;
+                if let Some(Answer::Shell(resp)) = answer {
+                    let renderer = ctx.renderer.as_ref().expect("only with rendering on");
+                    let html;
+                    (html, render, moved) = render_shell(&ctx, renderer, &entry.url, wait).await;
+                    answer = read(&ctx, &entry, resp, fetched_at, html).await;
+                }
+                match answer {
+                    Some(Answer::Page(mut output)) => {
+                        // Followed like a redirect, as a meta refresh is.
+                        if let Some(to) = moved {
+                            output.refresh = Some(to);
+                        }
+                        *output
+                    }
+                    // No answer: the parser panicked on this page (the panic hook has logged it). A
+                    // shell only comes back the first time.
+                    Some(Answer::Shell(_)) | None => {
+                        let error = Some("the parser crashed on this page".into());
+                        row(PageRecord { error, ..plain })
+                    }
+                }
             } else {
                 row(plain)
             };
@@ -950,6 +1030,62 @@ async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32) -> Done {
         result,
         output: Box::new(output),
         started,
+        render,
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// Has the parse pool read a page. `None`: the parser panicked on it.
+async fn read(
+    ctx: &Ctx,
+    entry: &UrlEntry,
+    resp: FetchResponse,
+    fetched_at: u64,
+    html: Html,
+) -> Option<Answer> {
+    let (reply, answer) = oneshot::channel();
+    let job = ParseJob {
+        entry: entry.clone(),
+        resp,
+        fetched_at,
+        html,
+        reply,
+    };
+    // Backpressure: while the parse pool is behind, wait here, slot held.
+    let _ = ctx.parse_tx.send(job).await;
+    answer.await.ok()
+}
+
+// -----------------------------------------------------------------------------
+
+/// Renders a shell if the budget has one more fetch for it: what the parse pool reads then,
+/// whether the budget was used, and where the page's script sent the browser if it left the page.
+/// The fetch task holds the site meanwhile, so it waits its usual time again afterwards.
+async fn render_shell(
+    ctx: &Ctx,
+    renderer: &Renderer,
+    url: &Url,
+    wait: Duration,
+) -> (Html, bool, Option<Url>) {
+    let (ask, given) = oneshot::channel();
+    let _ = ctx.budget_tx.send(ask);
+    if !given.await.unwrap_or(false) {
+        return (Html::Download { may_render: false }, false, None);
+    }
+    // A second visit to the site: it waits as long as the next fetch from it would.
+    sleep(wait).await;
+    match renderer.render(url).await {
+        Err(e) => (Html::RenderFailed(e), true, None),
+        Ok(page) => match normalize(url, page.url.as_str()) {
+            Some(to) if to == *url => {
+                let mut html = page.html;
+                html.truncate(html.floor_char_boundary(ctx.max_body));
+                (Html::Rendered(html), true, None)
+            }
+            // Its script sent the browser on: the download is kept.
+            to => (Html::Download { may_render: false }, true, to),
+        },
     }
 }
 
@@ -968,6 +1104,7 @@ fn on_done(
     let now = Instant::now();
     // No response at all: a timeout or a failed connection (DNS, refused, TLS).
     let unanswered = |e: &FetchError| e.retryable();
+    let budget = done.budget();
     let (host, entry, result, mut output) = match done {
         Done::Robots {
             host,
@@ -996,6 +1133,7 @@ fn on_done(
             result,
             output,
             started,
+            render: _,
         } => {
             let answered = !result.as_ref().is_err_and(unanswered);
             if answered {
@@ -1013,7 +1151,7 @@ fn on_done(
             (host, entry, result, output)
         }
     };
-    *spent += 1;
+    *spent += budget;
     tally.retries += u64::from(entry.retries > 0);
     let (retry, redirect) = match result {
         Err(e) => {
@@ -1092,15 +1230,30 @@ fn parse_worker(jobs: &Mutex<mpsc::Receiver<ParseJob>>, guesser: Option<&Guesser
 // -----------------------------------------------------------------------------
 
 /// Parses one page and answers with its row, WARC record included, and the links to follow,
-/// queued by the guesser's chance if there is one, else by depth.
+/// queued by the guesser's chance if there is one, else by depth. Or, if it may be rendered and is
+/// a shell, answers with the download, unread.
 fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
     let ParseJob {
         entry,
         resp,
         fetched_at,
+        html,
         reply,
     } = job;
-    let page = parse(&entry.url, &resp.body);
+    let (body, render_error) = match &html {
+        Html::Rendered(page) => (page.as_bytes(), None),
+        Html::RenderFailed(e) => (&resp.body[..], Some(e.clone())),
+        Html::Download { .. } => (&resp.body[..], None),
+    };
+    let page = parse(&entry.url, body);
+    // A bot check is never rendered: a browser might get past it.
+    if matches!(html, Html::Download { may_render: true })
+        && is_shell(&page.text, body)
+        && !is_check(&page.title, &page.text, body)
+    {
+        let _ = reply.send(Answer::Shell(resp)); // an abandoned fetch isn't listening
+        return;
+    }
     let refresh = page
         .refresh
         .filter(|(delay, _)| *delay <= MAX_REFRESH_DELAY)
@@ -1122,7 +1275,8 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
             })
             .collect()
     };
-    let (fingerprint, hash) = (simhash(&page.text), body_hash(&resp.body));
+    // Of what was read: shells of one site are often the same download.
+    let (fingerprint, hash) = (simhash(&page.text), body_hash(body));
     let row = StoreMsg::archived(
         PageRecord {
             status: Some(resp.status),
@@ -1142,6 +1296,8 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
                     nofollow: l.nofollow,
                 })
                 .collect(),
+            rendered: matches!(html, Html::Rendered(_)),
+            render_error,
             ..record(&entry, fetched_at)
         },
         Some(fingerprint),
@@ -1152,11 +1308,11 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
             truncated: resp.truncated,
         },
     );
-    let _ = reply.send(Output {
+    let _ = reply.send(Answer::Page(Box::new(Output {
         row,
         links,
         refresh,
-    }); // an abandoned fetch isn't listening
+    }))); // an abandoned fetch isn't listening
 }
 
 // -----------------------------------------------------------------------------
@@ -1229,6 +1385,7 @@ pub(crate) fn write_report(
         "save_every_secs": cfg.save_every.as_secs_f64(),
         "guesser": cfg.guesser,
         "explore": cfg.explore,
+        "render": cfg.render,
         "parse_workers": cores_each(workers),
         "workers": workers,
         "worker": worker,

@@ -60,18 +60,21 @@ fn settings_survive_a_trip_through_json() {
         resume: true,
         guesser: Some(PathBuf::from("/g/ü")),
         explore: 0.07,
+        render: 3,
         ..CrawlConfig::new(seeds, PathBuf::from("/out put/ü"))
     };
     let back: CrawlConfig = serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
     assert_eq!(format!("{back:?}"), format!("{cfg:?}"));
-    // Saved before the guesser and `explore` existed: breadth-first, nothing at random, as it was.
+    // Saved before the guesser, `explore` and `render` existed: breadth-first, nothing at random,
+    // nothing rendered, as it was.
     let mut old = serde_json::to_value(&cfg).unwrap();
-    old.as_object_mut().unwrap().remove("guesser").unwrap();
-    old.as_object_mut().unwrap().remove("explore").unwrap();
+    for field in ["guesser", "explore", "render"] {
+        old.as_object_mut().unwrap().remove(field).unwrap();
+    }
     let back: CrawlConfig = serde_json::from_value(old).unwrap();
-    assert_eq!((back.guesser, back.explore), (None, 0.0));
+    assert_eq!((back.guesser, back.explore, back.render), (None, 0.0, 0));
     let new = CrawlConfig::new(Vec::new(), PathBuf::new());
-    assert_eq!((new.guesser, new.explore), (None, 0.0));
+    assert_eq!((new.guesser, new.explore, new.render), (None, 0.0, 0));
 }
 
 fn out_dir(name: &str) -> PathBuf {
@@ -1130,6 +1133,10 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
         };
         bad.push(("max_rate", cfg));
     }
+    for render in [65, usize::MAX] {
+        let cfg = CrawlConfig { render, ..base() };
+        bad.push(("render", cfg));
+    }
     for (what, cfg) in bad {
         assert!(crawl(cfg).await.is_err(), "{what} accepted");
         assert!(!out.exists(), "{what}: created the output directory");
@@ -1145,6 +1152,7 @@ async fn rejects_bad_settings_before_touching_disk_or_network() {
         outage_pause: day,
         save_every: day,
         max_rate: Some(1e6),
+        render: 64,
         ..base()
     };
     let r = crawl(edge).await.unwrap();
@@ -1605,4 +1613,324 @@ async fn a_broken_guesser_stops_the_crawl_before_it_starts() {
     }
     assert_eq!(site.requests(), 0);
     std::fs::remove_dir_all(&model).ok();
+}
+
+// ---------- rendering (these need Chromium) ----------
+//
+// The sites are addressed as 127.0.0.1: the browser looks names up itself, without the crawl's
+// `resolve` overrides.
+
+const HERE: &str = "127.0.0.1";
+
+/// A page that is empty until its script runs.
+fn shell(script: &str) -> Reply {
+    Reply::html(format!(
+        r#"<title>App</title><div id="root"></div><script>{script}</script>"#
+    ))
+}
+
+/// A script that fills the page's root with `html`.
+fn fill(html: &str) -> String {
+    format!("document.getElementById('root').innerHTML = '{html}'")
+}
+
+/// `/app` writes its text and a link; `/check` is a bot check that would do the same; `/moves`
+/// sends the browser to `/elsewhere`; the twins are the same download, written differently.
+fn scripted(_: &str, path: &str, _: usize) -> Reply {
+    match path {
+        "/robots.txt" => Reply::new(404),
+        "/" => Reply::html(
+            r#"<a href="/app">a</a> <a href="/check">c</a> <a href="/moves">m</a>
+            <a href="/twin/1">1</a> <a href="/twin/2">2</a>"#,
+        ),
+        "/app" => shell(&fill(
+            r#"<p>Written by the script</p><a href="/from-script">more</a>"#,
+        )),
+        "/check" => Reply::html(format!(
+            r#"<title>Just a moment...</title><div id="root"></div><script>{}</script>"#,
+            fill(r#"<a href="/past-the-check">in</a>"#)
+        )),
+        "/moves" => shell("location.href = '/elsewhere'"),
+        _ if path.starts_with("/twin/") => {
+            shell("document.getElementById('root').textContent = 'Twin ' + location.pathname")
+        }
+        _ => Reply::html("<p>leaf</p>"),
+    }
+}
+
+fn row_at<'a>(rows: &'a [Value], url: &Url) -> &'a Value {
+    rows.iter()
+        .find(|r| r["url"] == url.as_str())
+        .unwrap_or_else(|| panic!("no row for {url}"))
+}
+
+fn report_json(out: &Path) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(out.join("report.json")).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_rendering_a_shell_is_kept_as_it_was_downloaded() {
+    let site = serve(scripted).await;
+    let out = out_dir("render-off");
+    crawl(config(vec![site.url(HERE, "/")], &out, Vec::new()))
+        .await
+        .unwrap();
+    let rows = rows(&out);
+    let app = row_at(&rows, &site.url(HERE, "/app"));
+    assert_eq!(
+        (&app["rendered"], &app["render_error"], &app["text"]),
+        (&Value::from(false), &Value::Null, &Value::from(""))
+    );
+    for (path, n) in [("/app", 1), ("/from-script", 0), ("/elsewhere", 0)] {
+        assert_eq!(site.hits(HERE, path), n, "{path}");
+    }
+    assert_eq!(report_json(&out)["config"]["render"], 0);
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shell_is_rendered_and_read_as_the_browser_shows_it() {
+    let site = serve(scripted).await;
+    let out = out_dir("render-on");
+    let cfg = CrawlConfig {
+        render: 2,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    let r = crawl(cfg).await.unwrap();
+    assert_eq!(errors(&r), 0);
+    let rows = rows(&out);
+    let at = |path: &str| row_at(&rows, &site.url(HERE, path));
+    // The script's text and link, from a second visit.
+    let app = at("/app");
+    assert_eq!(
+        (&app["status"], &app["rendered"], &app["render_error"]),
+        (&Value::from(200), &Value::from(true), &Value::Null)
+    );
+    assert_eq!(app["text"], "Written by the script more");
+    assert_eq!(
+        app["links"][0]["url"],
+        site.url(HERE, "/from-script").as_str()
+    );
+    // Its link is followed like any other.
+    let from = at("/from-script");
+    assert_eq!(
+        (&from["parent_url"], &from["depth"]),
+        (&app["url"], &2.into())
+    );
+    // A bot check never goes to the browser.
+    assert_eq!(at("/check")["rendered"], false);
+    // Where a script sends the browser is followed like a redirect; the download is kept.
+    let (moves, elsewhere) = (at("/moves"), at("/elsewhere"));
+    assert_eq!(
+        (&moves["rendered"], &moves["render_error"], &moves["error"]),
+        (&Value::from(false), &Value::Null, &Value::Null)
+    );
+    for field in ["depth", "priority", "parent_url"] {
+        assert_eq!(elsewhere[field], moves[field], "{field}");
+    }
+    assert_eq!(r.redirects, 1);
+    // One download, two pages: each hash is of what was read.
+    let (one, two) = (at("/twin/1"), at("/twin/2"));
+    assert_eq!(
+        (&one["text"], &two["text"]),
+        (&"Twin /twin/1".into(), &"Twin /twin/2".into())
+    );
+    assert_ne!(one["body_hash"], two["body_hash"]);
+    for (path, n) in [
+        ("/", 1),
+        ("/app", 2),
+        ("/from-script", 1),
+        ("/check", 1),
+        ("/past-the-check", 0),
+        ("/moves", 2),
+        ("/elsewhere", 2),
+        ("/twin/1", 2),
+        ("/twin/2", 2),
+    ] {
+        assert_eq!(site.hits(HERE, path), n, "{path}");
+    }
+    assert!(rows.iter().all(|r| r["rendered"].is_boolean()));
+    // The download is what is archived.
+    let warc = warc_text(&out);
+    assert!(warc.contains(r#"<div id="root"></div><script>"#));
+    assert!(!warc.contains(r#"<div id="root"><p>"#));
+    assert_eq!(report_json(&out)["config"]["render"], 2);
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_waits_for_the_site_as_a_fetch_would_and_holds_it_meanwhile() {
+    // The script writes for 1 s, so the render takes 2 s at least (1 s more of quiet).
+    let site = serve(|_, path, _| match path {
+        "/robots.txt" => Reply::new(404),
+        "/" => Reply::html(r#"<a href="/app">a</a> <a href="/other">o</a>"#),
+        "/app" => shell(
+            "let n = 0; const t = setInterval(() => { \
+             document.getElementById('root').textContent += 'word '; \
+             if (++n == 10) clearInterval(t) }, 100)",
+        ),
+        _ => Reply::html("leaf"),
+    })
+    .await;
+    let out = out_dir("render-wait");
+    let delay = Duration::from_millis(400);
+    let cfg = CrawlConfig {
+        render: 1,
+        min_delay: delay,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    crawl(cfg).await.unwrap();
+    let times = site.times(HERE);
+    let paths: Vec<&str> = times.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(paths, ["/robots.txt", "/", "/app", "/app", "/other"]);
+    let gap = |i: usize| times[i].1 - times[i - 1].1;
+    // The browser came the site's usual wait after the download,
+    assert!(gap(3) >= delay, "{:?} after the download", gap(3));
+    // and nothing else until the render was over and the site's wait after it.
+    let held = Duration::from_millis(1500) + delay;
+    assert!(gap(4) >= held, "{:?} after the render began", gap(4));
+    let app = row_at(&rows(&out), &site.url(HERE, "/app")).clone();
+    assert_eq!(app["text"], "word ".repeat(10).trim());
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_costs_a_fetch_and_starts_only_if_the_budget_has_one_left() {
+    let site = serve(|_, path, _| match path {
+        "/robots.txt" => Reply::new(404),
+        "/" => Reply::html(r#"<a href="/moves">m</a> <a href="/s/1">1</a> <a href="/s/2">2</a>"#),
+        "/moves" => shell("location.href = '/landing'"),
+        _ if path.starts_with("/s/") => shell(&fill(r#"<a href="/after">after</a>"#)),
+        _ => Reply::html("leaf"),
+    })
+    .await;
+    let out = out_dir("render-budget");
+    let cfg = CrawlConfig {
+        budget: 6,
+        render: 1,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    crawl(cfg).await.unwrap();
+    // The home page, two shells and their renders (one moving on), the third shell: none left to
+    // render it, nor to fetch where the first one went.
+    for (path, n) in [
+        ("/", 1),
+        ("/moves", 2),
+        ("/landing", 1),
+        ("/s/1", 2),
+        ("/s/2", 1),
+        ("/after", 0),
+    ] {
+        assert_eq!(site.hits(HERE, path), n, "{path}");
+    }
+    let rows = rows(&out);
+    let rendered: Vec<_> = rows.iter().map(|r| r["rendered"].clone()).collect();
+    assert_eq!(rendered, [false, false, true, false]);
+    let last = row_at(&rows, &site.url(HERE, "/s/2"));
+    assert_eq!(
+        (&last["render_error"], &last["error"]),
+        (&Value::Null, &Value::Null)
+    );
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_render_that_fails_keeps_the_download_and_says_why() {
+    let site = serve(|_, path, _| match path {
+        "/robots.txt" => Reply::new(404),
+        "/" => Reply::html(r#"<a href="/app">a</a> <a href="/next">n</a>"#),
+        _ => shell(&fill(r#"<a href="/from-script">more</a>"#)),
+    })
+    .await;
+    let out = out_dir("render-fails");
+    // The home page, the shell and its render: the budget is spent all the same.
+    let cfg = CrawlConfig {
+        budget: 3,
+        render: 1,
+        min_delay: Duration::from_millis(500),
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    let running = tokio::spawn(crawl(cfg));
+    // The site goes between the download and the render.
+    served(&site, 3).await;
+    site.down().await;
+    let r = running.await.unwrap().unwrap();
+    assert_eq!(r.pages, 2);
+    let rows = rows(&out);
+    assert_eq!(rows.len(), 2);
+    let app = row_at(&rows, &site.url(HERE, "/app"));
+    assert_eq!(
+        (&app["status"], &app["rendered"], &app["text"]),
+        (&Value::from(200), &Value::from(false), &Value::from(""))
+    );
+    let error = app["render_error"].as_str().unwrap();
+    assert!(error.starts_with("render: "), "{error}");
+    assert_eq!(site.hits(HERE, "/app"), 1);
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rendered_page_is_cut_where_a_download_would_be() {
+    // 3-byte characters, shifted by 0, 1 and 2 bytes: one of the cuts falls inside one.
+    let site = serve(|_, path, _| match path {
+        "/robots.txt" => Reply::new(404),
+        "/" => Reply::html(r#"<a href="/0">0</a> <a href="/1">1</a> <a href="/2">2</a>"#),
+        _ => shell(&format!(
+            "document.getElementById('root').textContent = '{}' + '€'.repeat(3000)",
+            "a".repeat(path[1..].parse().unwrap())
+        )),
+    })
+    .await;
+    let out = out_dir("render-cut");
+    let cfg = CrawlConfig {
+        render: 1,
+        max_body: 5_000,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    crawl(cfg).await.unwrap();
+    let rows = rows(&out);
+    for path in ["/0", "/1", "/2"] {
+        let page = row_at(&rows, &site.url(HERE, path));
+        assert_eq!(page["rendered"], true, "{path}");
+        let text = page["text"].as_str().unwrap();
+        assert!(
+            (4_000..5_000).contains(&text.len()),
+            "{path}: {} bytes",
+            text.len()
+        );
+    }
+    std::fs::remove_dir_all(&out).ok();
+}
+
+/// Run in a child process, with `CHROME` set to a program that isn't Chromium, by
+/// `a_browser_that_cant_start_stops_the_crawl_before_it_writes_anything`.
+#[tokio::test]
+#[ignore = "run by a_browser_that_cant_start_stops_the_crawl_before_it_writes_anything"]
+async fn crawl_with_a_broken_browser() {
+    let Some(out) = std::env::var_os("MCCRAWL_BROKEN_BROWSER") else {
+        return;
+    };
+    let out = PathBuf::from(out);
+    let site = serve(scripted).await;
+    let cfg = CrawlConfig {
+        render: 1,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    let e = crawl(cfg).await.unwrap_err().to_string();
+    assert!(e.contains("Chromium didn't start"), "{e}");
+    assert!(!out.exists(), "something was written");
+    assert_eq!(site.requests(), 0);
+}
+
+#[test]
+fn a_browser_that_cant_start_stops_the_crawl_before_it_writes_anything() {
+    let out = out_dir("broken-browser");
+    let o = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["crawl_with_a_broken_browser", "--exact", "--ignored"])
+        .env("CHROME", "/bin/false")
+        .env("MCCRAWL_BROKEN_BROWSER", &out)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success() && said.contains("1 passed"), "{said}");
 }

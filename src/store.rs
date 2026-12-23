@@ -40,6 +40,12 @@ pub struct PageRecord {
     pub canonical: Option<String>,
     pub noindex: bool,
     pub links: Vec<LinkOut>,
+    /// The text and links are the browser's, after the page's scripts ran (`render.rs`); the
+    /// archived response is the download.
+    pub rendered: bool,
+    /// Why a page that needed its scripts run couldn't be rendered: its text and links are the
+    /// download's.
+    pub render_error: Option<String>,
     /// The last three are set by the store, from `StoreMsg`: hashes as 16-digit hex, and the URL
     /// of an earlier page within SimHash distance `NEAR_DUP_BITS`.
     pub simhash: Option<String>,

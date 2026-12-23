@@ -612,6 +612,13 @@ impl Frontier {
 
     // -------------------------------------------------------------------------
 
+    /// The wait between two fetches from `host` as it stands, `Retry-After` aside.
+    pub fn delay(&self, host: HostId) -> Duration {
+        self.hosts[host as usize].delay
+    }
+
+    // -------------------------------------------------------------------------
+
     pub fn host_name(&self, host: HostId) -> &str {
         &self.hosts[host as usize].name
     }
