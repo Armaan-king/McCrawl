@@ -274,6 +274,8 @@ const SWITCHES: [&str; 28] = [
 pub struct Rendered {
     pub url: Url,
     pub html: String,
+    /// The HTTP status the browser got for the page it ended at, if it says.
+    pub status: Option<u16>,
 }
 
 /// Headless Chromium with up to `tabs` pages open at once. A tab that hangs is closed after `limit`;
@@ -524,9 +526,15 @@ async fn load(page: &Page, url: &Url, limit: Duration) -> Result<Rendered, Strin
             Ok(Ok(Some(at))) => Url::parse(&at).ok(),
             _ => None,
         };
+        let asked = "performance.getEntriesByType('navigation')[0]?.responseStatus ?? 0";
+        let status = match timeout(STEP, page.evaluate(asked)).await {
+            Ok(Ok(status)) => status.into_value::<u16>().ok().filter(|&s| s != 0),
+            _ => None,
+        };
         Ok(Rendered {
             url: at.unwrap_or_else(|| url.clone()),
             html,
+            status,
         })
     };
     tokio::select! {

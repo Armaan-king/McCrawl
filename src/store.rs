@@ -46,6 +46,9 @@ pub struct PageRecord {
     /// Why a page that needed its scripts run couldn't be rendered: its text and links are the
     /// download's.
     pub render_error: Option<String>,
+    /// What was read is a bot check page, not the page (`render::is_check`): its links aren't
+    /// followed, and the site waits twice as long.
+    pub bot_check: bool,
     /// The last three are set by the store, from `StoreMsg`: hashes as 16-digit hex, and the URL
     /// of an earlier page within SimHash distance `NEAR_DUP_BITS`.
     pub simhash: Option<String>,

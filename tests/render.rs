@@ -265,6 +265,12 @@ async fn answer(State(seen): State<Arc<Seen>>, req: Request) -> Response {
             seen.busy.fetch_sub(1, Ordering::SeqCst);
             html("<p>Slow page</p>")
         }
+        "/slow-down" => (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            [(CONTENT_TYPE, "text/html")],
+            "<p>Too many requests</p>",
+        )
+            .into_response(),
         _ => (axum::http::StatusCode::NOT_FOUND, "no such page").into_response(),
     }
 }
@@ -420,6 +426,17 @@ async fn a_script_that_moves_on_gives_the_page_it_leads_to() {
             "{path}: {}",
             page.html
         );
+    }
+}
+
+#[tokio::test]
+async fn the_status_the_browser_got_comes_back() {
+    let _shared = shared().await;
+    let (addr, _) = site().await;
+    let renderer = browser(1, LIMIT).await;
+    for (path, status) in [("/shell", 200), ("/slow-down", 429), ("/nowhere", 404)] {
+        let page = renderer.render(&at(addr, path)).await.unwrap();
+        assert_eq!(page.status, Some(status), "{path}");
     }
 }
 

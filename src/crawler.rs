@@ -218,6 +218,9 @@ enum Html {
     Rendered(String),
     /// The download, after rendering it failed with this error.
     RenderFailed(String),
+    /// The download, after the site turned the browser away (a 403, 429 or 503, or a bot check
+    /// page) as this says: a bot check.
+    Checked(String),
 }
 
 /// What the parse pool answers.
@@ -229,11 +232,13 @@ enum Answer {
 
 // -----------------------------------------------------------------------------
 
-/// What a page fetch leaves behind: its row, the links to follow, and where a meta refresh sends it.
+/// What a page fetch leaves behind: its row, the links to follow, where a meta refresh sends it,
+/// and whether it was a bot check.
 struct Output {
     row: StoreMsg,
     links: Vec<UrlEntry>,
     refresh: Option<Url>,
+    check: bool,
 }
 
 // -----------------------------------------------------------------------------
@@ -982,6 +987,8 @@ async fn fetch(ctx: Arc<Ctx>, job: Job, started: u32, wait: Duration) -> Done {
                 content_type: resp.content_type.clone(),
                 bytes: meta.bytes,
                 truncated: resp.truncated,
+                // Turned away: a bot check, whatever the page says (it isn't read).
+                bot_check: resp.status == 403,
                 ..record(&entry, fetched_at)
             };
             let output = if resp.is_html && (200..300).contains(&resp.status) {
@@ -1077,6 +1084,16 @@ async fn render_shell(
     sleep(wait).await;
     match renderer.render(url).await {
         Err(e) => (Html::RenderFailed(e), true, None),
+        // Not the page: the download is kept.
+        Ok(page) if page.status.is_some_and(|s| !(200..300).contains(&s)) => {
+            let status = page.status.unwrap_or_default();
+            let error = format!("render: the site answered {status}");
+            let html = match status {
+                403 | 429 | 503 => Html::Checked(error),
+                _ => Html::RenderFailed(error),
+            };
+            (html, true, None)
+        }
         Ok(page) => match normalize(url, page.url.as_str()) {
             Some(to) if to == *url => {
                 let mut html = page.html;
@@ -1171,6 +1188,7 @@ fn on_done(
                     retry_after: m.retry_after,
                 },
                 _ if server_error => Outcome::ServerError { elapsed },
+                _ if output.check => Outcome::Check { elapsed },
                 _ => Outcome::Ok { elapsed },
             };
             frontier.complete_page(host, outcome, now);
@@ -1237,20 +1255,31 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
         entry,
         resp,
         fetched_at,
-        html,
+        mut html,
         reply,
     } = job;
+    let shown = match &html {
+        Html::Rendered(page) => Some(parse(&entry.url, page.as_bytes())),
+        _ => None,
+    };
+    // The browser was shown a bot check instead of the page: the download is kept.
+    if let (Some(seen), Html::Rendered(page)) = (&shown, &html)
+        && is_check(&seen.title, &seen.text, page.as_bytes())
+    {
+        html = Html::Checked("render: the site answered with a bot check".into());
+    }
     let (body, render_error) = match &html {
         Html::Rendered(page) => (page.as_bytes(), None),
-        Html::RenderFailed(e) => (&resp.body[..], Some(e.clone())),
+        Html::RenderFailed(e) | Html::Checked(e) => (&resp.body[..], Some(e.clone())),
         Html::Download { .. } => (&resp.body[..], None),
     };
-    let page = parse(&entry.url, body);
+    let page = match shown {
+        Some(seen) if matches!(html, Html::Rendered(_)) => seen,
+        _ => parse(&entry.url, body),
+    };
+    let check = matches!(html, Html::Checked(_)) || is_check(&page.title, &page.text, body);
     // A bot check is never rendered: a browser might get past it.
-    if matches!(html, Html::Download { may_render: true })
-        && is_shell(&page.text, body)
-        && !is_check(&page.title, &page.text, body)
-    {
+    if matches!(html, Html::Download { may_render: true }) && !check && is_shell(&page.text, body) {
         let _ = reply.send(Answer::Shell(resp)); // an abandoned fetch isn't listening
         return;
     }
@@ -1258,7 +1287,7 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
         .refresh
         .filter(|(delay, _)| *delay <= MAX_REFRESH_DELAY)
         .map(|(_, url)| url);
-    let links = if page.nofollow {
+    let links = if page.nofollow || check {
         Vec::new()
     } else {
         let parent: Arc<str> = Arc::from(entry.url.as_str());
@@ -1298,6 +1327,7 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
                 .collect(),
             rendered: matches!(html, Html::Rendered(_)),
             render_error,
+            bot_check: check,
             ..record(&entry, fetched_at)
         },
         Some(fingerprint),
@@ -1316,6 +1346,7 @@ fn parse_page(job: ParseJob, guesser: Option<&Guesser>) {
         row,
         links,
         refresh,
+        check,
     }))); // an abandoned fetch isn't listening
 }
 
@@ -1338,6 +1369,7 @@ fn record(entry: &UrlEntry, fetched_at: u64) -> PageRecord {
 
 /// A row with nothing to archive or fingerprint: an error, a non-2xx or a non-HTML response.
 fn row(record: PageRecord) -> Output {
+    let check = record.bot_check;
     let row = StoreMsg {
         record,
         simhash: None,
@@ -1349,6 +1381,7 @@ fn row(record: PageRecord) -> Output {
         row,
         links,
         refresh: None,
+        check,
     }
 }
 

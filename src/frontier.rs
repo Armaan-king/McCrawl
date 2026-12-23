@@ -110,6 +110,11 @@ pub enum Outcome {
         elapsed: Duration,
     },
     NetworkError,
+    /// A bot check page instead of the page: the wait doubles, as for a 429, and it counts as a
+    /// failure, so a site that keeps checking is dropped.
+    Check {
+        elapsed: Duration,
+    },
 }
 
 // -----------------------------------------------------------------------------
@@ -547,6 +552,11 @@ impl Frontier {
             Outcome::NetworkError => {
                 h.failures += 1;
                 (Duration::ZERO, None)
+            }
+            Outcome::Check { elapsed } => {
+                h.failures += 1;
+                h.backoff = (h.backoff * 2).min(MAX_BACKOFF_FACTOR);
+                (elapsed, None)
             }
         };
         if h.failures >= self.cfg.max_host_failures {

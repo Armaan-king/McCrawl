@@ -231,6 +231,68 @@ fn rate_limit_backoff_doubles_halves_and_honors_retry_after() {
 }
 
 #[test]
+fn a_bot_check_doubles_the_wait_and_counts_as_a_failure() {
+    let t0 = Instant::now();
+    let mut f = frontier(cfg());
+    for i in 0..10 {
+        f.push(e(&format!("https://a.com/{i}"), 0), t0);
+    }
+    let h = allow(&mut f, t0);
+    let check = Outcome::Check { elapsed: ms(0) };
+    let mut t = t0 + s(1);
+    for wait in [2, 4, 8] {
+        job(&mut f, t);
+        f.complete_page(h, check, t);
+        assert!(
+            matches!(f.next(t), Next::WaitUntil(x) if x == t + s(wait)),
+            "{wait}"
+        );
+        assert_eq!(f.delay(h), s(wait));
+        t += s(wait);
+    }
+    // An ordinary page in between: the failures start again, the wait halves.
+    job(&mut f, t);
+    f.complete_page(h, Outcome::Ok { elapsed: ms(0) }, t);
+    assert!(matches!(f.next(t), Next::WaitUntil(x) if x == t + s(4)));
+    t += s(4);
+    for _ in 0..4 {
+        job(&mut f, t);
+        f.complete_page(h, check, t);
+        t += s(600);
+    }
+    assert_eq!(f.stats().dead_hosts, 0, "four in a row");
+    job(&mut f, t);
+    f.complete_page(h, check, t);
+    assert_eq!(
+        f.stats().dead_hosts,
+        1,
+        "five in a row: dropped like a dead site"
+    );
+    assert_eq!(f.stats().dropped_dead, 1, "the tenth page");
+    assert!(matches!(f.next(t + s(600)), Next::Done));
+}
+
+#[test]
+fn checks_without_end_never_overflow_the_backoff() {
+    let t0 = Instant::now();
+    let mut f = frontier(FrontierConfig {
+        max_host_failures: u32::MAX,
+        ..cfg()
+    });
+    for i in 0..41 {
+        f.push(e(&format!("https://a.com/{i}"), 0), t0);
+    }
+    let h = allow(&mut f, t0);
+    let mut t = t0 + s(1);
+    for _ in 0..40 {
+        job(&mut f, t);
+        f.complete_page(h, Outcome::Check { elapsed: ms(0) }, t);
+        assert_eq!(f.delay(h), f.delay(h).min(s(600)));
+        t += s(600);
+    }
+}
+
+#[test]
 fn site_crawl_delay_is_never_cut_by_backoff_cap() {
     let t0 = Instant::now();
     let mut f = frontier(cfg()); // max_backoff = 600 s
@@ -1268,6 +1330,7 @@ impl Sim {
                         retry_after,
                     },
                     7 => Outcome::ServerError { elapsed },
+                    8 => Outcome::Check { elapsed },
                     _ => Outcome::NetworkError,
                 };
                 let fails = m.page_fails.entry(host).or_default();
@@ -1279,7 +1342,8 @@ impl Sim {
                     Outcome::RateLimited { elapsed, .. } => {
                         (elapsed, retry_after.unwrap_or_default())
                     }
-                    Outcome::ServerError { elapsed } => {
+                    // A check's doubled wait only adds to this lower bound.
+                    Outcome::ServerError { elapsed } | Outcome::Check { elapsed } => {
                         *fails += 1;
                         (elapsed, Duration::ZERO)
                     }

@@ -1871,6 +1871,123 @@ async fn a_render_that_fails_keeps_the_download_and_says_why() {
     std::fs::remove_dir_all(&out).ok();
 }
 
+/// A bot check page that links on.
+fn check_page() -> Reply {
+    Reply::html(r#"<title>Just a moment...</title><a href="/past-the-check">in</a>"#)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bot_check_doubles_the_sites_wait_and_five_in_a_row_drop_it() {
+    // Check pages and 403s, taking turns.
+    let site = serve(|_, path, _| match path {
+        "/robots.txt" => Reply::new(404),
+        "/" => Reply::html(
+            (1..=9)
+                .map(|i| format!(r#"<a href="/p/{i}">{i}</a> "#))
+                .collect::<String>(),
+        ),
+        "/past-the-check" => Reply::html("<p>in</p>"),
+        _ if path.ends_with(['1', '3', '5', '7', '9']) => check_page(),
+        _ => Reply::new(403).body("<p>Forbidden</p>"),
+    })
+    .await;
+    let out = out_dir("bot-checks");
+    let delay = Duration::from_millis(20);
+    let cfg = CrawlConfig {
+        min_delay: delay,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    let r = crawl(cfg).await.unwrap();
+    assert_eq!((r.pages, r.frontier.dead_hosts), (6, 1));
+    // The four pages left: the checks' link was never queued.
+    assert_eq!(r.frontier.dropped_dead, 4);
+    let times = site.times(HERE);
+    assert_eq!(
+        times.len(),
+        7,
+        "robots.txt, the home page and five checks: {times:?}"
+    );
+    for (i, wait) in [(3, 2), (4, 4), (5, 8), (6, 16)] {
+        let gap = times[i].1 - times[i - 1].1;
+        assert!(gap >= delay * wait, "{gap:?} before the {i}th visit");
+    }
+    assert_eq!(
+        site.hits(HERE, "/past-the-check"),
+        0,
+        "a check's links aren't followed"
+    );
+    let rows = rows(&out);
+    for row in &rows {
+        let home = row["url"] == site.url(HERE, "/").as_str();
+        assert_eq!(row["bot_check"], !home, "{row}");
+        assert!(row["render_error"].is_null(), "{row}");
+    }
+    let statuses: Vec<_> = rows.iter().map(|r| r["status"].as_u64().unwrap()).collect();
+    assert!(statuses.contains(&403) && statuses.iter().filter(|&&s| s == 200).count() >= 2);
+    std::fs::remove_dir_all(&out).ok();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_that_turns_the_browser_away_keeps_the_download_and_is_a_bot_check_unless_its_lost()
+{
+    // Each is a shell when downloaded; the browser's visit after it is answered differently.
+    let site = serve(|_, path, n| match (path, n) {
+        ("/robots.txt", _) => Reply::new(404),
+        ("/", _) => Reply::html(
+            r#"<a href="/429">1</a> <a href="/403">2</a> <a href="/404">3</a> <a href="/check">4</a>"#,
+        ),
+        (_, 0) => shell(&fill(r#"<p>The page</p><a href="/from-script">more</a>"#)),
+        ("/check", _) => check_page(),
+        _ => Reply::new(path[1..].parse().unwrap()).header("content-type", "text/html").body("<p>No</p>"),
+    })
+    .await;
+    let out = out_dir("render-turned-away");
+    let cfg = CrawlConfig {
+        render: 1,
+        ..config(vec![site.url(HERE, "/")], &out, Vec::new())
+    };
+    let r = crawl(cfg).await.unwrap();
+    assert_eq!(r.pages, 5);
+    let rows = rows(&out);
+    for (path, error, check) in [
+        ("/429", "render: the site answered 429", true),
+        ("/403", "render: the site answered 403", true),
+        ("/404", "render: the site answered 404", false),
+        ("/check", "render: the site answered with a bot check", true),
+    ] {
+        let row = row_at(&rows, &site.url(HERE, path));
+        assert_eq!(row["render_error"], error, "{path}");
+        assert_eq!(row["bot_check"], check, "{path}");
+        // The download, as it was: the status, text and title of the shell.
+        assert_eq!(
+            (
+                &row["status"],
+                &row["rendered"],
+                &row["text"],
+                &row["title"]
+            ),
+            (
+                &Value::from(200),
+                &Value::from(false),
+                &Value::from(""),
+                &Value::from("App")
+            ),
+            "{path}"
+        );
+        assert_eq!(site.hits(HERE, path), 2, "{path}");
+    }
+    assert_eq!(
+        site.hits(HERE, "/past-the-check") + site.hits(HERE, "/from-script"),
+        0
+    );
+    let warc = warc_text(&out);
+    assert!(
+        !warc.contains("WARC-Type: conversion"),
+        "nothing rendered is archived"
+    );
+    std::fs::remove_dir_all(&out).ok();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rendered_page_is_cut_where_a_download_would_be() {
     // 3-byte characters, shifted by 0, 1 and 2 bytes: one of the cuts falls inside one.

@@ -858,6 +858,7 @@ fn rows_are_one_line_each_and_round_trip() {
         .collect();
     let want = [
         "body_hash",
+        "bot_check",
         "bytes",
         "canonical",
         "content_type",
