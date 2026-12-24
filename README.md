@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** all five parts are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), [pages that need JavaScript](#pages-that-need-javascript), and [searching a crawl](#searching-a-crawl). 286 tests. Results are [below](#results).
+> **Status:** all five parts are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), [pages that need JavaScript](#pages-that-need-javascript), and [searching a crawl](#searching-a-crawl). 286 tests. Results are [below](#results), and every command is in [Commands](#commands).
 
 ## How it works
 
@@ -293,57 +293,59 @@ With `--render`, a page that stays empty until its script runs is opened again i
 - **A crawl can't answer what it didn't fetch.** For 5 of the 30 questions, such as "what is a bloom filter" or "what is a CRDT", no method found a relevant page, and for 4 of them the crawl doesn't seem to have one.
 - **The judge's quality only breaks ties** in the mixed list. Mixing keeps ranks, not how well each page matched, so weighing quality in let a good page that barely matched overtake the only right answer.
 
-## Using it
+## Commands
 
-Build once, with `cargo build --release`; the program is `mccrawl`.
+Run every command from the project folder. `run-<id>` stands for a crawl's folder in `~/mccrawl-data/`.
+
+### Set up once
 
 ```sh
-# Crawl real sites, the links most likely to lead to good pages first (the link guesser in
-# ~/mccrawl-data/guesser, made by `ml/guesser.py export`). --contact goes into the User-Agent
-# so site owners can reach you.
-mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler
+cargo build --release                                                  # the crawler: ./target/release/mccrawl
+python3 -m venv .venv && .venv/bin/pip install -r ml/requirements.txt  # the Python side: judge, guesser, search
+sudo pacman -S chromium                                                # only for --render (or your system's package manager)
+```
+
+The trained judge and link guesser are not in the repository yet: they are kept in `data/` and `~/mccrawl-data/guesser`. On a fresh copy, crawl with `--breadth-first`; judging, comparing and searching need the judge.
+
+### Run the tests
+
+```sh
+cargo test                                                     # every test
+cargo test --test politeness                                   # one file: here, the proof that it stays polite
+.venv/bin/python tests/warc_check.py ~/mccrawl-data/run-<id>   # a crawl's web archive, read by an independent library
+```
+
+### Crawl
+
+```sh
+C=https://example.com/about-my-crawler   # your page or email address: it goes in the User-Agent so site owners can reach you
+
+# Real sites, the links most likely to lead to good pages first (the link guesser in ~/mccrawl-data/guesser)
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C
 
 # The same without a guesser: links in the order they were found (breadth-first)
-mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --breadth-first
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C --breadth-first
 
 # One fetch in ten goes to a link picked at random, whatever the guesser thinks of it: pages to train
 # the next guesser on. They have "priority": 1 in pages.jsonl
-mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --explore 0.1
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C --explore 0.1
 
-# The same, opening at most 60 new connections a second (for a router that struggles)
-mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --max-rate 60
+# At most 60 new connections a second (for a router that struggles)
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C --max-rate 60
 
-# The same crawl, split between 4 processes
-mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --workers 4
+# Split between 4 processes
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C --workers 4
 
-# Pages that stay empty until their JavaScript runs are opened in headless Chromium, which must be
-# installed (for example `sudo pacman -S chromium`). Each such page costs one more fetch of the budget;
-# 4 browser tabs by default, each about 100 to 300 MB of memory
-mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact https://example.com/about-my-crawler --render --render-tabs 4
+# Pages that stay empty until their JavaScript runs are opened in headless Chromium. Each such page
+# costs one more fetch of the budget; 4 browser tabs by default, each about 100 to 300 MB of memory
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C --render --render-tabs 4
+
+# Into a folder of your choice (it must not hold an earlier crawl)
+./target/release/mccrawl crawl --seeds seeds/technical.txt --budget 30000 --contact $C --out ~/mccrawl-data/my-crawl
 
 # Carry on a crawl that was stopped or crashed, with the settings it had
-mccrawl crawl --resume ~/mccrawl-data/run-<id>
-
-# Serve the fake web, to point a crawl at it (prints a curl example)
-mccrawl mockweb --hosts 10000 --port 8080
-
-# Speed tests against the fake web
-mccrawl bench --mode raw --concurrency 64,256,1024
-mccrawl bench --mode polite
-mccrawl bench --mode raw --workers 1,2,4,8 --concurrency 256
-
-# Check a crawl's web archive with an independent library
-uv run --with warcio python tests/warc_check.py ~/mccrawl-data/run-<id>
-
-# Search crawls: judge them first (see ml/harvest.py), then make the index (in ~/mccrawl-data/search;
-# a page in several crawls is kept once, from the last), then ask
-.venv/bin/python ml/search.py index ~/mccrawl-data/run-<id> ~/mccrawl-data/run-<other-id>
-.venv/bin/python ml/search.py query "how does Raft elect a leader"
-.venv/bin/python ml/search.py query "EADDRINUSE" -n 5 --by keywords    # or --by meaning
-.venv/bin/python ml/search.py query "how does Raft elect a leader" --no-rerank   # faster, without the reranker
+./target/release/mccrawl crawl --resume ~/mccrawl-data/run-<id>
 ```
-
-The first search downloads the reranker, Qwen3-Reranker-0.6B (1.2 GB, Apache 2.0), from Hugging Face.
 
 A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fetch: title, text, links, fingerprints) and `report.json` (the numbers above) to `~/mccrawl-data/` unless `--out` says otherwise. Ctrl-C stops it gracefully, saves everything and prints the command that carries it on; a second Ctrl-C quits at once, back to the last save. `--theme mocha` switches the colors.
 
@@ -352,6 +354,89 @@ With `--workers N`, each worker writes its own `worker-0/`, `worker-1/`, … wit
 With `--render`, a page that is empty until its script runs is opened again in the browser, after the site's usual wait. Its row says `"rendered": true` and has the text and links the browser showed; the web archive keeps the download, followed by the browser's version as a `conversion` record. If the browser fails, the row keeps the download and `render_error` says why.
 
 Bot checks ("Just a moment...", or a 403) are noticed and never got past: the row says `"bot_check": true`, its links aren't followed, the site's wait doubles, and five in a row drop the site. The same goes for a site that turns the browser away.
+
+### Judge and compare crawls
+
+```sh
+D=~/mccrawl-data/run-<id>
+.venv/bin/python ml/score.py $D --out $D/scored.jsonl                                 # main text, language, copies
+HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py score $D/scored.jsonl $D/judged.jsonl  # the judge's chance that each page is good
+
+# Good pages per fetch, crawls side by side (each judged first), cut to the shortest
+.venv/bin/python ml/harvest.py ~/mccrawl-data/run-<id> ~/mccrawl-data/run-<other-id>
+```
+
+### Search
+
+```sh
+# Make the index from judged crawls (in ~/mccrawl-data/search, or --out DIR); a page in several is kept once, from the last
+.venv/bin/python ml/search.py index ~/mccrawl-data/run-<id> ~/mccrawl-data/run-<other-id>
+
+.venv/bin/python ml/search.py query "how does Raft elect a leader"
+.venv/bin/python ml/search.py query "EADDRINUSE" -n 5 --by keywords                # or --by meaning
+.venv/bin/python ml/search.py query "how does Raft elect a leader" --no-rerank     # faster, without the reranker
+.venv/bin/python ml/search.py query "how does Raft elect a leader" --index DIR     # another index
+```
+
+The first search downloads the reranker, Qwen3-Reranker-0.6B (1.2 GB, Apache 2.0), from Hugging Face.
+
+### The fake web and speed tests
+
+```sh
+./target/release/mccrawl mockweb --hosts 10000 --port 8080   # serve the fake web, to point a crawl at it (prints a curl example)
+./target/release/mccrawl bench --mode raw --concurrency 64,256,1024
+./target/release/mccrawl bench --mode polite
+./target/release/mccrawl bench --mode raw --workers 1,2,4,8 --concurrency 256
+```
+
+A bench run leaves several GB of pages in `~/mccrawl-data/bench-<time>`: delete it once read.
+
+### Train the judge and the guesser again
+
+In the order part 3 was built. This needs the hand ratings in `data/`, which stay on your computer.
+
+```sh
+# 1. Score saved pages (newest crawl first), then rate 300 of them by hand, 0 to 3, by ml/rubric.md
+.venv/bin/python ml/score.py ~/mccrawl-data/run-<newest> ~/mccrawl-data/run-<older> --out data/pages.jsonl
+.venv/bin/python ml/rate.py data/pages.jsonl data/rastings.jsonl
+
+# 2. Claude's ratings (ml/label.py), checked blind against yours
+.venv/bin/python ml/compare.py data/claude_ratings.jsonl
+
+# 3. The judge: train it, the locked test (runs once, then only shows its result), judge every page
+HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py train
+HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py test
+HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py score
+
+# 4. The guesser: every link and how good its page was, from those crawls and from any crawl judged on its own
+.venv/bin/python ml/links.py ~/mccrawl-data/run-<newest> ~/mccrawl-data/run-<older> --out data/links.jsonl
+D=~/mccrawl-data/run-<id>
+.venv/bin/python ml/links.py $D --pages $D/scored.jsonl --scores $D/judged.jsonl --out data/links-NAME.jsonl
+#    train it, the locked test (once), and hand it to the crawler (~/mccrawl-data/guesser)
+HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py train data/links.jsonl data/links-*.jsonl
+HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py test
+HF_HUB_OFFLINE=1 .venv/bin/python ml/guesser.py export
+```
+
+### Try every part on one crawl
+
+About 10 minutes: the tests, a crawl from sites the guesser didn't learn from, its archive checked, judged, compared and searched.
+
+```sh
+C=https://example.com/about-my-crawler
+D=~/mccrawl-data/final-test; S=~/mccrawl-data/search-final-test
+cargo build --release && cargo test && \
+./target/release/mccrawl crawl --seeds seeds/unseen.txt --budget 10000 --render --contact $C --out $D && \
+.venv/bin/python tests/warc_check.py $D && \
+.venv/bin/python ml/score.py $D --out $D/scored.jsonl && \
+HF_HUB_OFFLINE=1 .venv/bin/python ml/judge.py score $D/scored.jsonl $D/judged.jsonl && \
+.venv/bin/python ml/harvest.py $D && \
+.venv/bin/python ml/search.py index $D --out $S && \
+.venv/bin/python ml/search.py query "how does Raft elect a leader" --index $S && \
+.venv/bin/python ml/search.py query "GOMAXPROCS" -n 5 --index $S
+```
+
+Good looks like: every `test result` ok; the archive check without errors; about 55 to 65 good pages per 100 fetches (58 to 64 in the crawls above); Raft pages first, and GOMAXPROCS with a match near 1.00. For the guesser against breadth-first, crawl again with `--breadth-first --out ~/mccrawl-data/final-bfs`, judge it the same way, and give both folders to `ml/harvest.py`.
 
 ## The plan
 
@@ -416,11 +501,4 @@ src/        the crawler's code, one file per box above
 tests/      the tests, one file per code file
 seeds/      the starting sites for the real crawl
 ml/         Python: the judge, the link guesser, comparing crawls, and search
-```
-
-## Running the tests
-
-```sh
-cargo test                     # run every test
-cargo test --test politeness   # one file: here, the proof that it stays polite
 ```
