@@ -1,6 +1,6 @@
 //! Terminal output rendered to strings: number formats, the live panel (exact text, and every
-//! line within `WIDTH` whatever the numbers), the banner, summary and table, and the redraw
-//! sequence. Color is checked by stripping it: colored output must read exactly like plain.
+//! line within `WIDTH` whatever the numbers), the banner, summary, table and search results,
+//! and the redraw sequence. Color is checked by stripping it: colored output must read exactly like plain.
 
 use std::{collections::BTreeMap, ffi::OsStr, time::Duration};
 
@@ -8,7 +8,7 @@ use mccrawl::{
     frontier::FrontierStats,
     metrics::{Progress, Tally},
     store::StoreSummary,
-    ui::{self, Dashboard, Paint, Theme, WIDTH, bytes, clock, count, ms},
+    ui::{self, Dashboard, Hit, Paint, Theme, WIDTH, bytes, clock, count, ms},
 };
 
 /// Removes the color codes (`ESC [ ... m`).
@@ -520,6 +520,7 @@ fn the_summary_says_what_was_fetched_and_where_it_went() {
         String::new(),
         "  out     ~/mccrawl-data/run-1".into(),
         "          pages.jsonl · report.json · 3 WARC files".into(),
+        "  next    mccrawl index ~/mccrawl-data/run-1".into(),
     ];
     assert_eq!(
         ui::summary(&plain(), &r, 1, false, "~/mccrawl-data/run-1"),
@@ -547,12 +548,139 @@ fn the_summary_says_what_was_fetched_and_where_it_went() {
     let rendering = ui::summary(&plain(), &r, 1, false, "/data");
     assert_eq!(rendering[3], want[3]);
     assert_eq!(rendering[4], "  1,204 rendered · 0 bot checks");
-    assert_eq!(rendering[5..], early[4..7]);
+    assert_eq!(rendering[5..8], early[4..7]);
+    assert_eq!(rendering[8..], ["  next    mccrawl index /data"]);
     (r.rendered, r.bot_checks) = (0, 3);
     assert_eq!(
         ui::summary(&plain(), &r, 1, false, "/data")[4],
         "  0 rendered · 3 bot checks"
     );
+}
+
+fn hit(title: &str, matched: Option<f64>, sentence: &str) -> Hit {
+    Hit {
+        title: title.into(),
+        url: format!("https://x.dev/{}", title.len()),
+        matched,
+        quality: 0.456,
+        sentence: sentence.into(),
+    }
+}
+
+#[test]
+fn search_results_show_rank_title_match_quality_address_and_sentence() {
+    let hits = [
+        hit(
+            "How Raft elects a leader",
+            Some(0.974),
+            "A candidate needs a majority.",
+        ),
+        hit("", None, ""), // no title: the address instead; no sentence: no line
+        hit("   ", Some(0.0), " "),
+    ];
+    let want = [
+        "   1  How Raft elects a leader",
+        "      match 0.97 · quality 0.46",
+        "      https://x.dev/24",
+        "      A candidate needs a majority.",
+        "",
+        "   2  https://x.dev/0",
+        "      quality 0.46",
+        "      https://x.dev/0",
+        "",
+        "   3  https://x.dev/3",
+        "      match 0.00 · quality 0.46",
+        "      https://x.dev/3",
+        "",
+    ];
+    assert_eq!(ui::hits(&plain(), &hits, None), want);
+    let colored = ui::hits(&Paint::new(Theme::Mocha, true), &hits, None);
+    assert_eq!(colored.iter().map(|l| strip(l)).collect::<Vec<_>>(), want);
+    assert_eq!(ui::hits(&plain(), &[], None), ["  nothing found"]);
+    assert_eq!(ui::hits(&plain(), &[], Some(30)), ["  nothing found"]);
+    // The match's color says how likely an answer it is: green from 0.7, yellow from 0.3, red below.
+    let k = Paint::new(Theme::Monokai, true);
+    let shown = |m: f64| ui::hits(&k, &[hit("t", Some(m), "")], None)[1].clone();
+    for (m, color) in [
+        (0.7, k.good("0.70")),
+        (0.69, k.warn("0.69")),
+        (0.3, k.warn("0.30")),
+    ] {
+        assert!(shown(m).contains(&color), "{m}: {:?}", shown(m));
+    }
+    for (m, color) in [
+        (0.29, k.bad("0.29")),
+        (1.0, k.good("1.00")),
+        (f64::NAN, k.bad("NaN")),
+    ] {
+        assert!(shown(m).contains(&color), "{m}: {:?}", shown(m));
+    }
+}
+
+#[test]
+fn in_a_window_titles_and_sentences_wrap_inside_their_indent() {
+    let long = hit(
+        "Raft: The Understandable Distributed Consensus Protocol",
+        Some(0.5),
+        "Candidate receives vote from itself and two peer votes so it becomes leader",
+    );
+    let lines = ui::hits(&plain(), &[long], Some(36));
+    let want = [
+        "   1  Raft: The Understandable",
+        "      Distributed Consensus Protocol", // exactly the 30 columns left
+        "      match 0.50 · quality 0.46",
+        "      https://x.dev/55",
+        "      Candidate receives vote from",
+        "      itself and two peer votes so",
+        "      it becomes leader",
+        "",
+    ];
+    assert_eq!(lines, want);
+    // 30 characters fit after the indent; exactly 30 stays on one line.
+    let fits = hit("t", None, &format!("{} {}", "a".repeat(14), "b".repeat(15)));
+    assert_eq!(
+        ui::hits(&plain(), &[fits], Some(36))[3].trim(),
+        "a".repeat(14) + " " + &"b".repeat(15)
+    );
+    // A word longer than the line gets one of its own; a tiny window still leaves 20 columns.
+    let word = hit("t", None, &format!("go {} on", "x".repeat(50)));
+    let lines = ui::hits(&plain(), &[word], Some(36));
+    assert_eq!(
+        lines[3..6],
+        [
+            "      go".to_owned(),
+            format!("      {}", "x".repeat(50)),
+            "      on".into()
+        ]
+    );
+    let tiny = hit("t", None, &"word ".repeat(10));
+    let lines = ui::hits(&plain(), &[tiny], Some(3));
+    assert_eq!(
+        lines[3..6],
+        [
+            "      word word word word",
+            "      word word word word",
+            "      word word"
+        ]
+    );
+    // Without a width nothing wraps, however long.
+    let one = hit("t", None, &"word ".repeat(100));
+    assert_eq!(ui::hits(&plain(), &[one], None).len(), 5);
+}
+
+#[test]
+fn a_result_reads_from_the_json_search_py_writes() {
+    let h: Hit = serde_json::from_str(
+        r#"{"title": "T", "url": "https://u.dev/", "match": null, "quality": 0.5, "sentence": "S"}"#,
+    )
+    .unwrap();
+    assert_eq!((h.title.as_str(), h.matched, h.quality), ("T", None, 0.5));
+    let h: Hit = serde_json::from_str(
+        r#"{"title": "", "url": "u", "match": 0.25, "quality": 1, "sentence": ""}"#,
+    )
+    .unwrap();
+    assert_eq!(h.matched, Some(0.25));
+    assert!(serde_json::from_str::<Hit>(r#"{"title": "T"}"#).is_err());
 }
 
 #[test]

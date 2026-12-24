@@ -1,22 +1,27 @@
-//! The `mccrawl` command: `crawl` the web from a seeds file, serve the synthetic `mockweb`, or
-//! `bench` the crawler against it.
+//! The `mccrawl` command: `crawl` the web from a seeds file, `judge` and `compare` crawls, `index`
+//! them and `search` them, serve the synthetic `mockweb`, or `bench` the crawler against it.
+//! Judging, comparing and search run the Python scripts in `ml/` with the project's `.venv`.
 
 use std::{
+    ffi::OsString,
     fs::OpenOptions,
     io::{IsTerminal, Write as _},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{ExitCode, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use clap::{Args, Parser, Subcommand, ValueEnum, value_parser};
+use clap::{
+    Args, CommandFactory, Parser, Subcommand, ValueEnum, builder::NonEmptyStringValueParser,
+    error::ErrorKind, value_parser,
+};
 use mccrawl::{
     checkpoint,
     crawler::{self, BoxError, CrawlConfig},
     guesser,
     metrics::{self, Progress, Report},
     mockweb::{self, MockConfig},
-    ui::{self, Dashboard, Live, Paint, Theme},
+    ui::{self, Dashboard, Hit, Live, Paint, Theme},
     workers,
 };
 use serde::Serialize;
@@ -25,8 +30,20 @@ use tokio::sync::watch;
 /// When stderr isn't a terminal, a plain progress line comes this often.
 const PLAIN_EVERY: Duration = Duration::from_secs(5);
 
+/// The project folder, with the Python half (`ml/`, `.venv/`); its scripts read `data/` from here.
+const PROJECT: &str = env!("CARGO_MANIFEST_DIR");
+
+/// The examples below the commands; `{h}` and `{h:#}` turn the header style on and off.
+const EXAMPLES: &str = "{h}Examples:{h:#}
+  mccrawl crawl --seeds seeds/technical.txt --budget 10000 --render
+  mccrawl index ~/mccrawl-data/run-1797169571
+  mccrawl search \"how does Raft elect a leader\"
+  mccrawl compare ~/mccrawl-data/run-1797169571 ~/mccrawl-data/run-1797170000";
+
 #[derive(Parser)]
-#[command(name = "mccrawl", version, about = "A fast, polite web crawler.", styles = ui::help_styles())]
+#[command(name = "mccrawl", version, about = "A fast, polite web crawler.",
+          after_help = EXAMPLES.replace("{h}", &header(false)).replace("{h:#}", &header(true)),
+          styles = ui::help_styles())]
 struct Cli {
     /// Color theme
     #[arg(long, value_enum, default_value_t, global = true)]
@@ -37,10 +54,31 @@ struct Cli {
 
 // -----------------------------------------------------------------------------
 
+/// The codes that turn the help's header style on, or off with `reset`. Clap leaves them out
+/// when the help doesn't go to a terminal.
+fn header(reset: bool) -> String {
+    let style = ui::help_styles().get_header().to_owned();
+    if reset {
+        style.render_reset().to_string()
+    } else {
+        style.render().to_string()
+    }
+}
+
+// -----------------------------------------------------------------------------
+
 #[derive(Subcommand)]
 enum Command {
     /// Crawl the web, starting from a file of seed URLs
     Crawl(CrawlArgs),
+    /// Judge every page of crawls: the chance, from 0 to 1, that it is good
+    Judge(Crawls),
+    /// Compare crawls by how many good pages they found for their fetches (judging them first)
+    Compare(Crawls),
+    /// Make the search index from crawls (judging them first)
+    Index(IndexArgs),
+    /// Search the index by meaning and by keywords, best answers first
+    Search(SearchArgs),
     /// Serve the synthetic test web on localhost until Ctrl-C
     Mockweb(MockArgs),
     /// Measure crawl speed against an in-process mock web
@@ -57,8 +95,9 @@ struct CrawlArgs {
     /// File with one seed URL per line; `#` starts a comment
     #[arg(long, required_unless_present = "resume")]
     seeds: Option<PathBuf>,
-    /// URL or email address where site owners can reach you; it goes in the User-Agent
-    #[arg(long, required_unless_present = "resume")]
+    /// URL or email address where site owners can reach you; it goes in the User-Agent. Set
+    /// MCCRAWL_CONTACT to give it once for every crawl
+    #[arg(long)]
     contact: Option<String>,
     /// Carry on a crawl that was stopped or crashed, with the settings it had
     #[arg(long, value_name = "DIR", conflicts_with_all = [
@@ -112,6 +151,56 @@ struct CrawlArgs {
     #[arg(long, value_name = "N", default_value_t = 4, requires = "render",
           value_parser = value_parser!(u32).range(1..=64))]
     render_tabs: u32,
+}
+
+// -----------------------------------------------------------------------------
+
+#[derive(Args)]
+struct Crawls {
+    /// Crawl folders, such as ~/mccrawl-data/run-1797169571
+    #[arg(required = true, value_name = "CRAWL")]
+    crawls: Vec<PathBuf>,
+}
+
+// -----------------------------------------------------------------------------
+
+#[derive(Args)]
+struct IndexArgs {
+    #[command(flatten)]
+    crawls: Crawls,
+    /// Where the index goes, replacing the one there [default: ~/mccrawl-data/search]
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+}
+
+// -----------------------------------------------------------------------------
+
+#[derive(Args)]
+struct SearchArgs {
+    /// What to look for: a question, words, or a name such as EADDRINUSE
+    #[arg(value_parser = NonEmptyStringValueParser::new())]
+    question: String,
+    /// Results to show
+    #[arg(short, default_value_t = 10, value_parser = value_parser!(u32).range(1..))]
+    n: u32,
+    /// Look by meaning, by keywords, or both
+    #[arg(long, value_enum, default_value_t = By::Both)]
+    by: By,
+    /// Skip the reranker: much faster, a little less accurate
+    #[arg(long)]
+    fast: bool,
+    /// The index to search [default: ~/mccrawl-data/search]
+    #[arg(long, value_name = "DIR")]
+    index: Option<PathBuf>,
+}
+
+// -----------------------------------------------------------------------------
+
+#[derive(Clone, Copy, ValueEnum)]
+enum By {
+    Both,
+    Meaning,
+    Keywords,
 }
 
 // -----------------------------------------------------------------------------
@@ -218,6 +307,10 @@ async fn main() -> ExitCode {
         Err(e) => Err(format!("can't watch for Ctrl-C: {e}").into()),
         Ok(stop) => match cli.command {
             Command::Crawl(a) => crawl(a, cli.theme, stop).await,
+            Command::Judge(a) => judge(a, cli.theme, stop).await,
+            Command::Compare(a) => compare(a, cli.theme, stop).await,
+            Command::Index(a) => index(a, cli.theme, stop).await,
+            Command::Search(a) => search(a, cli.theme, stop).await,
             Command::Mockweb(a) => serve_mock(a, cli.theme, stop).await,
             Command::Bench(a) => bench(a, cli.theme, stop).await,
             Command::Worker => unreachable!("handled above"),
@@ -301,9 +394,10 @@ async fn crawl(a: CrawlArgs, theme: Theme, stop: watch::Receiver<bool>) -> Resul
 
 /// The settings of a crawl that starts from a seeds file.
 fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
-    let (Some(path), Some(contact)) = (&a.seeds, &a.contact) else {
-        unreachable!("clap asks for both unless there is --resume");
+    let Some(path) = &a.seeds else {
+        unreachable!("clap asks for it unless there is --resume");
     };
+    let contact = contact(a);
     let name = path.display();
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("can't read the seeds file {name}: {e}"))?;
@@ -314,7 +408,7 @@ fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
     if seeds.is_empty() {
         return Err(format!("no usable seed URLs in {name}").into());
     }
-    let user_agent = crawler::user_agent(contact).map_err(|e| format!("--contact: {e}"))?;
+    let user_agent = crawler::user_agent(&contact).map_err(|e| format!("--contact: {e}"))?;
     let out = match &a.out {
         Some(out) => out.clone(),
         None => default_out("run")?,
@@ -353,6 +447,30 @@ fn new_crawl(a: &CrawlArgs, k: &Paint) -> Result<CrawlConfig, BoxError> {
 
 // -----------------------------------------------------------------------------
 
+/// `--contact`, or else `MCCRAWL_CONTACT`. Without either, a usage error (exit code 2).
+fn contact(a: &CrawlArgs) -> String {
+    let env = std::env::var("MCCRAWL_CONTACT").ok();
+    match a.contact.clone().or(env).filter(|c| !c.is_empty()) {
+        Some(c) => c,
+        None => {
+            let mut cli = Cli::command();
+            cli.build();
+            let crawl = cli
+                .find_subcommand_mut("crawl")
+                .expect("crawl is a command");
+            crawl
+                .error(
+                    ErrorKind::MissingRequiredArgument,
+                    "--contact is needed: a URL or email address where site owners can reach \
+                     you (or set MCCRAWL_CONTACT)",
+                )
+                .exit()
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+
 /// " · 4 workers", or nothing for an ordinary crawl.
 fn workers_fact(k: &Paint, workers: usize) -> String {
     if workers == 1 {
@@ -371,6 +489,268 @@ fn explore_fact(k: &Paint, share: f64) -> String {
     // Rounded, as 0.07 × 100 is 7.000000000000001.
     let percent = (share * 1e4).round() / 100.0;
     k.label(" · ") + &k.value(&format!("{percent}%")) + &k.label(" random links")
+}
+
+// -----------------------------------------------------------------------------
+
+async fn judge(a: Crawls, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
+    let k = Paint::detect(theme, std::io::stderr().is_terminal());
+    let dirs = crawl_dirs(&a.crawls)?;
+    banner(&k, "judge", &crawls_fact(&k, &dirs), &places(&k, &dirs));
+    for dir in &dirs {
+        judge_one(&k, dir, &stop).await?;
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+async fn compare(a: Crawls, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
+    let k = Paint::detect(theme, std::io::stderr().is_terminal());
+    let dirs = crawl_dirs(&a.crawls)?;
+    let facts = crawls_fact(&k, &dirs) + &k.label(" · good = the judge's p ≥ 0.5");
+    banner(&k, "compare", &facts, &places(&k, &dirs));
+    judge_unjudged(&k, &dirs, &stop).await?;
+    let args: Vec<OsString> = dirs.iter().map(|d| d.into()).collect();
+    python("harvest", &args, &stop, false).await?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+async fn index(a: IndexArgs, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
+    let k = Paint::detect(theme, std::io::stderr().is_terminal());
+    let dirs = crawl_dirs(&a.crawls.crawls)?;
+    let out = match &a.out {
+        Some(out) => std::path::absolute(out)?,
+        None => data_dir("search")?,
+    };
+    let place = k.label("into ") + &k.value(&tilde(&out));
+    banner(&k, "index", &crawls_fact(&k, &dirs), &place);
+    judge_unjudged(&k, &dirs, &stop).await?;
+    step(
+        &k,
+        "reading the pages for their meaning and their words",
+        None,
+    );
+    let mut args: Vec<OsString> = vec!["index".into()];
+    args.extend(dirs.iter().map(|d| d.into()));
+    args.extend(["--out".into(), out.clone().into()]);
+    python("search", &args, &stop, false).await?;
+    let k_out = Paint::detect(theme, std::io::stdout().is_terminal());
+    print(&[format!(
+        "  {} {}",
+        k_out.label("next "),
+        k_out.value(&search_command(&a.out, "\"your question\""))
+    )]);
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+async fn search(a: SearchArgs, theme: Theme, stop: watch::Receiver<bool>) -> Result<(), BoxError> {
+    let k = Paint::detect(theme, std::io::stderr().is_terminal());
+    let index = match &a.index {
+        Some(dir) => std::path::absolute(dir)?,
+        None => data_dir("search")?,
+    };
+    let (by, word) = match a.by {
+        By::Both => ("by meaning and keywords", "both"),
+        By::Meaning => ("by meaning", "meaning"),
+        By::Keywords => ("by keywords", "keywords"),
+    };
+    let facts = k.value(by) + &k.label(if a.fast { " · fast" } else { " · reranked" });
+    banner(
+        &k,
+        "search",
+        &facts,
+        &(k.label("in ") + &k.value(&tilde(&index))),
+    );
+    let mut args: Vec<OsString> = vec!["query".into(), a.question.clone().into()];
+    args.extend([
+        "--index".into(),
+        index.into(),
+        "-n".into(),
+        a.n.to_string().into(),
+    ]);
+    args.extend(["--by".into(), word.into()]);
+    if a.fast {
+        args.push("--no-rerank".into());
+    }
+    args.push("--json".into());
+    if k.color() {
+        ui::emit(&format!("  {}", k.label("searching…")));
+    }
+    let found = python("search", &args, &stop, true).await;
+    if k.color() {
+        ui::emit("\r\x1b[2K");
+    }
+    let hits = String::from_utf8_lossy(&found?)
+        .lines()
+        .map(serde_json::from_str::<Hit>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("ml/search.py gave a result McCrawl can't read: {e}"))?;
+    let terminal = std::io::stdout().is_terminal();
+    let k_out = Paint::detect(theme, terminal);
+    print(&ui::hits(&k_out, &hits, ui::columns().filter(|_| terminal)));
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+/// The search command for an index: `--index` only if it isn't the usual one.
+fn search_command(out: &Option<PathBuf>, question: &str) -> String {
+    match out {
+        Some(dir) => format!("mccrawl search {question} --index {}", tilde(dir)),
+        None => format!("mccrawl search {question}"),
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// Crawl folders as given, made absolute (the scripts run from the project folder). Each must
+/// hold a finished or stopped crawl, which has a `report.json`.
+fn crawl_dirs(given: &[PathBuf]) -> Result<Vec<PathBuf>, BoxError> {
+    given
+        .iter()
+        .map(|p| {
+            let dir = std::path::absolute(p)?;
+            if !dir.join("report.json").is_file() {
+                return Err(format!(
+                    "{} holds no crawl: there is no report.json in it",
+                    tilde(&dir)
+                )
+                .into());
+            }
+            Ok(dir)
+        })
+        .collect()
+}
+
+// -----------------------------------------------------------------------------
+
+/// "1 crawl" or "3 crawls".
+fn crawls_fact(k: &Paint, dirs: &[PathBuf]) -> String {
+    let noun = if dirs.len() == 1 { " crawl" } else { " crawls" };
+    k.value(&dirs.len().to_string()) + &k.label(noun)
+}
+
+// -----------------------------------------------------------------------------
+
+/// The first crawl folder, and how many more.
+fn places(k: &Paint, dirs: &[PathBuf]) -> String {
+    let more = match dirs.len() {
+        1 => String::new(),
+        n => k.label(&format!(" and {} more", n - 1)),
+    };
+    k.value(&tilde(&dirs[0])) + &more
+}
+
+// -----------------------------------------------------------------------------
+
+/// Judges the crawls that need it: never judged, or carried on since.
+async fn judge_unjudged(
+    k: &Paint,
+    dirs: &[PathBuf],
+    stop: &watch::Receiver<bool>,
+) -> Result<(), BoxError> {
+    for dir in dirs.iter().filter(|d| unjudged(d)) {
+        judge_one(k, dir, stop).await?;
+    }
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+/// Whether a crawl has to be judged: `scored.jsonl` or `judged.jsonl` is missing, or the crawl
+/// ended (wrote `report.json`) after it was judged.
+fn unjudged(dir: &Path) -> bool {
+    let modified = |f: &str| {
+        std::fs::metadata(dir.join(f))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    match (
+        modified("scored.jsonl"),
+        modified("judged.jsonl"),
+        modified("report.json"),
+    ) {
+        (Some(_), Some(judged), Some(ended)) => judged < ended,
+        _ => true,
+    }
+}
+
+// -----------------------------------------------------------------------------
+
+/// Reads a crawl's pages (`ml/score.py`: main text, language, copies) into `scored.jsonl`,
+/// then judges them (`ml/judge.py score`) into `judged.jsonl`, both in the crawl's folder.
+async fn judge_one(k: &Paint, dir: &Path, stop: &watch::Receiver<bool>) -> Result<(), BoxError> {
+    let (scored, judged) = (dir.join("scored.jsonl"), dir.join("judged.jsonl"));
+    step(k, "reading the pages of", Some(dir));
+    let args = [dir.into(), "--out".into(), scored.clone().into()];
+    python("score", &args, stop, false).await?;
+    step(k, "judging them", None);
+    let args = ["score".into(), scored.into(), judged.into()];
+    python("judge", &args, stop, false).await?;
+    Ok(())
+}
+
+// -----------------------------------------------------------------------------
+
+/// One step of a longer job, on stderr: "  ▸ judging them".
+fn step(k: &Paint, what: &str, dir: Option<&Path>) {
+    let dir = dir
+        .map(|d| format!(" {}", k.value(&tilde(d))))
+        .unwrap_or_default();
+    ui::emit(&format!("  {} {}{dir}\n", k.accent("▸"), k.label(what)));
+}
+
+// -----------------------------------------------------------------------------
+
+/// Runs `ml/<script>.py` with the project's Python (`MCCRAWL_PYTHON` if set) from the project
+/// folder. Its output goes to the terminal, or with `capture` its stdout comes back.
+async fn python(
+    script: &str,
+    args: &[OsString],
+    stop: &watch::Receiver<bool>,
+    capture: bool,
+) -> Result<Vec<u8>, BoxError> {
+    let project = Path::new(PROJECT);
+    let python = match std::env::var_os("MCCRAWL_PYTHON").filter(|p| !p.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => {
+            let venv = project.join(".venv");
+            if !venv.join("bin/python").exists() {
+                return Err(format!(
+                    "no Python environment in {}: make it with `python3 -m venv .venv && \
+                     .venv/bin/pip install -r ml/requirements.txt` in {}",
+                    tilde(&venv),
+                    tilde(project)
+                )
+                .into());
+            }
+            venv.join("bin/python")
+        }
+    };
+    let script = format!("ml/{script}.py");
+    let mut cmd = tokio::process::Command::new(&python);
+    cmd.arg(project.join(&script))
+        .args(args)
+        .current_dir(project);
+    if capture {
+        cmd.stdout(Stdio::piped());
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("can't run {}: {e}", tilde(&python)))?;
+    let out = child.wait_with_output().await?;
+    if *stop.borrow() {
+        return Err(format!("stopped during {script}").into());
+    }
+    if !out.status.success() {
+        return Err(format!("{script} stopped with an error (above)").into());
+    }
+    Ok(out.stdout)
 }
 
 // -----------------------------------------------------------------------------
@@ -706,15 +1086,20 @@ fn explain(e: BoxError, out: &Path) -> BoxError {
 // -----------------------------------------------------------------------------
 
 fn default_out(kind: &str) -> Result<PathBuf, BoxError> {
-    let home = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .ok_or("HOME is not set; pass --out")?;
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    Ok(PathBuf::from(home)
-        .join("mccrawl-data")
-        .join(format!("{kind}-{secs}")))
+    data_dir(&format!("{kind}-{secs}"))
+}
+
+// -----------------------------------------------------------------------------
+
+/// `~/mccrawl-data/<name>`.
+fn data_dir(name: &str) -> Result<PathBuf, BoxError> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .ok_or("HOME is not set; name the folder with --out or --index")?;
+    Ok(PathBuf::from(home).join("mccrawl-data").join(name))
 }
 
 // -----------------------------------------------------------------------------

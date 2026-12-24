@@ -17,15 +17,19 @@ page on a test site, are never trained on: training stops if one turns up.
 import json
 import random
 import sys
+import warnings
 from datetime import date
 from pathlib import Path
 
-import numpy as np
-import torch
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+# The libraries' chatter, as in search.py: urllib3's note that it can't use SOCKS proxies (none are
+# used), the "Loading weights" bars, and notes the Hugging Face Hub sends. Errors still show.
+warnings.filterwarnings("ignore", message="SOCKS support")
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from transformers import AutoModelForSequenceClassification, AutoTokenizer  # noqa: E402
 
-from compare import auc, user_split
-from score import MODEL, REVISION
+from compare import auc, user_split  # noqa: E402
+from score import MODEL, REVISION  # noqa: E402 (it quiets the Hub and the bars too)
 
 CHUNK, CHUNKS = 510, 4            # tokens per chunk (512 minus [CLS] and [SEP]), chunks read per page
 L2, STEPS, RATE = 1.0, 2000, 0.05  # the head's penalty, gradient steps and step size

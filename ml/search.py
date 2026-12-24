@@ -2,7 +2,9 @@
 
     .venv/bin/python ml/search.py index CRAWL_DIR [CRAWL_DIR ...] [--out DIR]
     .venv/bin/python ml/search.py query "how does Raft elect a leader" [--index DIR] [-n 10] [--by both]
-                                        [--no-rerank]
+                                        [--no-rerank] [--json]
+
+(`mccrawl index` and `mccrawl search` run these; --json gives `mccrawl search` one line per result.)
 
 index reads each crawl's scored.jsonl and judged.jsonl (see ml/harvest.py for how a crawl is judged) and
 writes two files to DIR (default ~/mccrawl-data/search), replacing the ones there:
@@ -276,6 +278,7 @@ def main():
     q.add_argument("-n", type=int, default=10, help="results to show (default 10)")
     q.add_argument("--by", choices=["both", "meaning", "keywords"], default="both")
     q.add_argument("--no-rerank", action="store_true", help="leave the order as merged, without the reranker")
+    q.add_argument("--json", action="store_true", help="one JSON line per result: title, url, match, quality, sentence")
     a = ap.parse_args()
     if a.command == "index":
         return index(a.crawls, a.out)
@@ -284,6 +287,11 @@ def main():
     con, V = open_index(a.index)
     results = search(a.question, con, V, encoder() if a.by != "keywords" else None, a.n, a.by,
                      None if a.no_rerank else reranker())
+    if a.json:
+        for r in results:
+            print(json.dumps({"title": r["title"] or "", "url": r["url"], "match": r["match"], "quality": r["p"],
+                              "sentence": sentence(r["text"], a.question)}, ensure_ascii=False))
+        return
     if not results:
         print("nothing found")
     for rank, r in enumerate(results, 1):

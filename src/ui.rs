@@ -1,5 +1,5 @@
 //! Terminal output: two color themes (Monokai Pro, the default, and Catppuccin Mocha), the
-//! start banner, the live crawl panel, the end summary and the bench table. Everything renders
+//! start banner, the live crawl panel, the end summary, the bench table and search results. Everything renders
 //! to strings, with or without color, so it is tested without a terminal; `Live` draws the
 //! panel in place on stderr.
 
@@ -12,6 +12,7 @@ use std::{
 };
 
 use clap::builder::styling::{Color, RgbColor, Style, Styles};
+use serde::Deserialize;
 
 use crate::metrics::{Progress, Report};
 
@@ -722,11 +723,105 @@ pub fn summary(
             k.label(&format!("{rows} · report.json · {files} WARC {noun}"))
         ),
     ]);
-    if stopped_early {
-        let command = format!("mccrawl crawl --resume {out}");
-        lines.push(format!("  {}{}", k.label("resume  "), k.value(&command)));
+    let (label, command) = if stopped_early {
+        ("resume  ", format!("mccrawl crawl --resume {out}"))
+    } else {
+        ("next    ", format!("mccrawl index {out}"))
+    };
+    lines.push(format!("  {}{}", k.label(label), k.value(&command)));
+    lines
+}
+
+// -----------------------------------------------------------------------------
+
+/// One search result, as `ml/search.py query --json` writes it.
+#[derive(Debug, Deserialize)]
+pub struct Hit {
+    pub title: String,
+    pub url: String,
+    /// How sure the reranker is that the page answers, from 0 to 1; none without it.
+    #[serde(rename = "match")]
+    pub matched: Option<f64>,
+    /// The judge's chance that the page is good.
+    pub quality: f64,
+    /// The sentence that matches the question best.
+    pub sentence: String,
+}
+
+// -----------------------------------------------------------------------------
+
+/// Search results: the rank and title, then the match (green from 0.7, yellow from 0.3, red
+/// below: likely, maybe and unlikely answers) and quality, the address, and the sentence that
+/// matches best. With the window's width in `cols`, titles and sentences wrap inside their
+/// indent (addresses never do).
+pub fn hits(k: &Paint, hits: &[Hit], cols: Option<usize>) -> Vec<String> {
+    if hits.is_empty() {
+        return vec![format!("  {}", k.label("nothing found"))];
+    }
+    const INDENT: &str = "      ";
+    let width = cols.map(|c| c.saturating_sub(INDENT.len()).max(20));
+    let mut lines = Vec::new();
+    for (i, h) in hits.iter().enumerate() {
+        let title = if h.title.trim().is_empty() {
+            &h.url
+        } else {
+            &h.title
+        };
+        let rank = k.accent(&format!("{:>2}", i + 1));
+        for (j, part) in wrap(title, width).iter().enumerate() {
+            let head = if j == 0 {
+                format!("  {rank}  ")
+            } else {
+                INDENT.into()
+            };
+            lines.push(format!("{head}{}", k.value(part)));
+        }
+        let mut facts = Vec::new();
+        if let Some(m) = h.matched {
+            let text = format!("{m:.2}");
+            let shown = match m {
+                m if m >= 0.7 => k.good(&text),
+                m if m >= 0.3 => k.warn(&text),
+                _ => k.bad(&text),
+            };
+            facts.push(k.label("match ") + &shown);
+        }
+        facts.push(k.label("quality ") + &k.value(&format!("{:.2}", h.quality)));
+        lines.push(format!("{INDENT}{}", facts.join(&k.label(" · "))));
+        lines.push(format!("{INDENT}{}", k.label(&h.url)));
+        let sentence = wrap(&h.sentence, width);
+        lines.extend(sentence.iter().map(|part| format!("{INDENT}{part}")));
+        lines.push(String::new());
     }
     lines
+}
+
+// -----------------------------------------------------------------------------
+
+/// The text in lines of at most `width` characters, broken between words (a longer word gets a
+/// line of its own); one line without a width, none for empty text.
+fn wrap(text: &str, width: Option<usize>) -> Vec<String> {
+    let Some(width) = width else {
+        return Vec::from_iter((!text.trim().is_empty()).then(|| text.trim().to_owned()));
+    };
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 1 + word.chars().count() <= width => {
+                line.push(' ');
+                line.push_str(word);
+            }
+            _ => lines.push(word.to_owned()),
+        }
+    }
+    lines
+}
+
+// -----------------------------------------------------------------------------
+
+/// The width of the terminal on stderr, in columns.
+pub fn columns() -> Option<usize> {
+    window().map(|(cols, _)| cols)
 }
 
 // -----------------------------------------------------------------------------

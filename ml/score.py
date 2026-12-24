@@ -17,13 +17,23 @@ import argparse
 import collections
 import json
 import multiprocessing
+import warnings
 from pathlib import Path
 
-import py3langid
-import torch
-import trafilatura
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
-from warcio.archiveiterator import ArchiveIterator
+# The libraries' chatter, as in search.py: urllib3's note that it can't use SOCKS proxies (none are
+# used), the "Loading weights" bars, and notes the Hugging Face Hub sends. Errors still show.
+warnings.filterwarnings("ignore", message="SOCKS support")
+import py3langid  # noqa: E402
+import torch  # noqa: E402
+import trafilatura  # noqa: E402
+from huggingface_hub.utils import logging as hub_logging  # noqa: E402
+from transformers import AutoModelForSequenceClassification, AutoTokenizer  # noqa: E402
+from transformers.utils import logging as transformers_logging  # noqa: E402
+from warcio.archiveiterator import ArchiveIterator  # noqa: E402
+
+hub_logging.set_verbosity_error()
+transformers_logging.set_verbosity_error()
+transformers_logging.disable_progress_bar()
 
 MODEL = "HuggingFaceFW/fineweb-edu-classifier"
 REVISION = "284663cbb2dabf9bda30d8f8cc49601251ee1631"

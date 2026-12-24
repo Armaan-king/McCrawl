@@ -1,5 +1,6 @@
 //! The `mccrawl` binary end to end: bad arguments refused before anything is created, a crawl
-//! of a local site, a stop signal (graceful, then forced), the mock web server and a bench.
+//! of a local site, a stop signal (graceful, then forced), the mock web server and a bench; and
+//! judge, compare, index and search, with a fake Python that logs what it was asked to run.
 //! Output is piped here, so these runs also check the plain mode: no color, no redraws.
 //! Linux only: the tests send signals and read `/proc`.
 #![cfg(target_os = "linux")]
@@ -31,7 +32,10 @@ fn dir(name: &str) -> PathBuf {
 
 fn command(args: &[&str]) -> Command {
     let mut c = Command::new(BIN);
-    c.args(args).env_remove("NO_COLOR");
+    c.args(args)
+        .env_remove("NO_COLOR")
+        .env_remove("MCCRAWL_CONTACT")
+        .env_remove("MCCRAWL_PYTHON");
     c
 }
 
@@ -172,9 +176,39 @@ fn help_lists_every_command_and_flag() {
     let o = mccrawl(&["--help"]);
     assert!(o.status.success());
     let help = text(&o.stdout);
-    for word in ["crawl", "mockweb", "bench", "--theme", "monokai", "mocha"] {
+    for word in [
+        "crawl",
+        "judge",
+        "compare",
+        "index",
+        "search",
+        "mockweb",
+        "bench",
+        "--theme",
+        "monokai",
+        "mocha",
+        "Examples:",
+        "mccrawl search \"how does Raft elect a leader\"",
+    ] {
         assert!(help.contains(word), "{word} missing from:\n{help}");
     }
+    let help = text(&mccrawl(&["search", "--help"]).stdout);
+    for flag in [
+        "<QUESTION>",
+        "-n <N>",
+        "--by",
+        "meaning",
+        "keywords",
+        "--fast",
+        "--index",
+    ] {
+        assert!(help.contains(flag), "{flag} missing from:\n{help}");
+    }
+    let help = text(&mccrawl(&["index", "--help"]).stdout);
+    assert!(
+        help.contains("<CRAWL>...") && help.contains("--out"),
+        "{help}"
+    );
     assert!(!help.contains('\x1b'), "color in piped help");
     let help = text(&mccrawl(&["crawl", "--help"]).stdout);
     for flag in [
@@ -197,6 +231,7 @@ fn help_lists_every_command_and_flag() {
     ] {
         assert!(help.contains(flag), "{flag} missing");
     }
+    assert!(help.contains("MCCRAWL_CONTACT"), "{help}");
     // 128 slots is the home-network limit; more took a home router down.
     assert!(help.contains("[default: 128]"), "{help}");
     let o = mccrawl(&["--version"]);
@@ -259,7 +294,45 @@ fn crawl_refuses_bad_input_before_creating_anything() {
         assert_eq!(o.status.code(), Some(2), "{extra:?}: {}", text(&o.stderr));
         assert!(!out.exists(), "{extra:?} created the output");
     }
-    assert!(text(&crawl(&[]).stderr).contains("--contact"));
+    assert!(text(&crawl(&[]).stderr).contains("--contact is needed"));
+    // MCCRAWL_CONTACT gives it once for every crawl; an empty one is no contact.
+    let with_env = |value: &str, extra: &[&str]| {
+        let mut args = vec![
+            "crawl",
+            "--seeds",
+            s(&seeds),
+            "--out",
+            s(&out),
+            "--breadth-first",
+        ];
+        args.extend(extra);
+        command(&args)
+            .env("MCCRAWL_CONTACT", value)
+            .output()
+            .unwrap()
+    };
+    let o = with_env("", &[]);
+    assert_eq!(o.status.code(), Some(2), "{}", text(&o.stderr));
+    assert!(!out.exists());
+    // It is checked like --contact, and --contact wins over it.
+    let o = with_env("not a contact", &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("error: --contact: the contact must be"));
+    let flag_wins = ["--contact", CONTACT, "--workers", "9", "--concurrency", "8"];
+    let o = with_env("not a contact", &flag_wins);
+    let err = text(&o.stderr);
+    assert!(
+        err.contains("error: 9 workers need at least 9 slots"),
+        "{err}"
+    );
+    assert!(!out.exists());
+    // A resumed crawl keeps its own contact: the variable doesn't clash with --resume.
+    let o = command(&["crawl", "--resume", s(&d)])
+        .env("MCCRAWL_CONTACT", CONTACT)
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("there is no saved crawl in"));
     for setting in [
         &["--budget", "5"][..],
         &["--workers", "2"],
@@ -323,6 +396,308 @@ fn crawl_refuses_bad_input_before_creating_anything() {
     std::fs::remove_dir_all(&d).ok();
 }
 
+/// A Python stand-in: logs `cwd|args` to `$FAKE_LOG`, writes what score.py and judge.py would,
+/// prints a line for harvest.py and the results in `$FAKE_HITS` for a search, sleeps
+/// `$FAKE_SLEEP` seconds, and exits with `$FAKE_EXIT`.
+const FAKE_PYTHON: &str = r#"#!/bin/sh
+echo "$(pwd)|$*" >> "$FAKE_LOG"
+case "$1" in
+  */score.py) for last; do :; done; : > "$last" ;;
+  */judge.py) : > "$4" ;;
+  */harvest.py) echo "the harvest table" ;;
+  */search.py) [ "$2" = query ] && cat "$FAKE_HITS" ;;
+esac
+sleep "${FAKE_SLEEP:-0}"
+exit "${FAKE_EXIT:-0}"
+"#;
+
+struct Fake {
+    root: PathBuf,
+    log: PathBuf,
+    hits: PathBuf,
+    python: PathBuf,
+}
+
+impl Fake {
+    fn new(name: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir(name);
+        let python = root.join("python");
+        std::fs::write(&python, FAKE_PYTHON).unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (log, hits) = (root.join("log"), root.join("hits.jsonl"));
+        std::fs::write(&hits, "").unwrap();
+        Fake {
+            root,
+            log,
+            hits,
+            python,
+        }
+    }
+
+    /// A crawl folder with only a `report.json`, which is all a finished crawl needs here.
+    fn crawl(&self, name: &str) -> PathBuf {
+        let d = self.root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("report.json"), "{}").unwrap();
+        d
+    }
+
+    /// `mccrawl` with this Python, run from the fake's folder, with its folder as `$HOME`.
+    fn run(&self, args: &[&str], env: &[(&str, &str)]) -> Output {
+        let mut c = command(args);
+        c.current_dir(&self.root)
+            .env("HOME", &self.root)
+            .env("MCCRAWL_PYTHON", &self.python)
+            .env("FAKE_LOG", &self.log)
+            .env("FAKE_HITS", &self.hits);
+        c.envs(env.iter().copied()).output().unwrap()
+    }
+
+    /// The runs logged since the last call, as `script args` with the paths shortened.
+    fn runs(&self) -> Vec<String> {
+        let log = std::fs::read_to_string(&self.log).unwrap_or_default();
+        let _ = std::fs::remove_file(&self.log);
+        let project = env!("CARGO_MANIFEST_DIR");
+        log.lines()
+            .map(|l| {
+                let (cwd, args) = l.split_once('|').unwrap();
+                assert_eq!(cwd, project, "not run from the project folder: {l}");
+                args.replace(&format!("{project}/"), "")
+                    .replace(s(&self.root), "ROOT")
+            })
+            .collect()
+    }
+}
+
+/// Sets a file's modification time `secs` from now.
+fn touch(path: &Path, secs: i64) {
+    let now = std::time::SystemTime::now();
+    let at = if secs >= 0 {
+        now + Duration::from_secs(secs as u64)
+    } else {
+        now - Duration::from_secs(secs.unsigned_abs())
+    };
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(at)
+        .unwrap();
+}
+
+#[test]
+fn judge_compare_and_index_run_the_python_half_with_the_paths_filled_in() {
+    let f = Fake::new("python");
+    let (a, b) = (f.crawl("a"), f.crawl("b"));
+    // judge: score.py then judge.py, with absolute paths (it was given a relative one), from
+    // the project folder, where the scripts find data/.
+    let o = f.run(&["judge", "a"], &[]);
+    let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{stderr}");
+    assert_eq!(
+        f.runs(),
+        [
+            "ml/score.py ROOT/a --out ROOT/a/scored.jsonl",
+            "ml/judge.py score ROOT/a/scored.jsonl ROOT/a/judged.jsonl",
+        ]
+    );
+    let banner = format!("McCrawl {} · judge · 1 crawl · ", env!("CARGO_PKG_VERSION"));
+    assert!(stderr.contains(&banner), "{stderr}");
+    assert!(stderr.contains("▸ reading the pages of ") && stderr.contains("▸ judging them"));
+    assert!(
+        stdout.is_empty() && !stderr.contains('\x1b'),
+        "{stdout}{stderr}"
+    );
+    // judge always judges again; several crawls in turn.
+    assert!(f.run(&["judge", s(&a), s(&b)], &[]).status.success());
+    assert_eq!(f.runs().len(), 4);
+    // compare judges only the crawls that need it: here none, then the one ended since.
+    let o = f.run(&["compare", s(&a), s(&b)], &[]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(f.runs(), ["ml/harvest.py ROOT/a ROOT/b"]);
+    assert!(text(&o.stdout).contains("the harvest table"));
+    assert!(text(&o.stderr).contains("· compare · 2 crawls · good = the judge's p ≥ 0.5 · "));
+    touch(&b.join("judged.jsonl"), -60); // judged a minute before the crawl was carried on
+    assert!(f.run(&["compare", s(&a), s(&b)], &[]).status.success());
+    assert_eq!(
+        f.runs(),
+        [
+            "ml/score.py ROOT/b --out ROOT/b/scored.jsonl",
+            "ml/judge.py score ROOT/b/scored.jsonl ROOT/b/judged.jsonl",
+            "ml/harvest.py ROOT/a ROOT/b",
+        ]
+    );
+    // Missing either file means judging again.
+    std::fs::remove_file(a.join("scored.jsonl")).unwrap();
+    let c = f.crawl("c");
+    std::fs::write(c.join("scored.jsonl"), "").unwrap();
+    touch(&c.join("scored.jsonl"), -60);
+    assert!(f.run(&["index", s(&a), s(&b), s(&c)], &[]).status.success());
+    let runs = f.runs();
+    assert_eq!(runs.len(), 5, "{runs:?}");
+    assert!(
+        runs[0].starts_with("ml/score.py ROOT/a ") && runs[2].starts_with("ml/score.py ROOT/c ")
+    );
+    // index: into ~/mccrawl-data/search, or --out made absolute, then the search to try next.
+    assert_eq!(
+        runs[4],
+        "ml/search.py index ROOT/a ROOT/b ROOT/c --out ROOT/mccrawl-data/search"
+    );
+    let o = f.run(&["index", s(&a), "--out", "idx"], &[]);
+    assert!(o.status.success());
+    assert_eq!(f.runs(), ["ml/search.py index ROOT/a --out ROOT/idx"]);
+    assert!(text(&o.stderr).contains("· index · 1 crawl · into "));
+    assert!(text(&o.stdout).contains("next  mccrawl search \"your question\" --index "));
+    let o = f.run(&["index", s(&a)], &[]);
+    assert_eq!(
+        text(&o.stdout).trim(),
+        "next  mccrawl search \"your question\""
+    );
+    f.runs();
+    // A folder without a crawl is refused before any Python runs; so is a missing one.
+    std::fs::create_dir_all(f.root.join("empty")).unwrap();
+    for args in [
+        ["judge", "empty"],
+        ["compare", "nowhere"],
+        ["index", "empty"],
+    ] {
+        let o = f.run(&args, &[]);
+        assert_eq!(o.status.code(), Some(1), "{args:?}");
+        assert!(text(&o.stderr).contains("holds no crawl: there is no report.json in it"));
+        assert!(f.runs().is_empty(), "{args:?} ran Python");
+    }
+    // Usage errors: no crawl given.
+    for cmd in ["judge", "compare", "index"] {
+        assert_eq!(f.run(&[cmd], &[]).status.code(), Some(2), "{cmd}");
+    }
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn a_failed_or_stopped_script_ends_the_job_there() {
+    let f = Fake::new("python-fails");
+    f.crawl("a");
+    let o = f.run(&["judge", "a"], &[("FAKE_EXIT", "3")]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("error: ml/score.py stopped with an error (above)"));
+    assert_eq!(f.runs().len(), 1, "judge.py ran after score.py failed");
+    // A Python that can't be started is named.
+    let o = f.run(&["judge", "a"], &[("MCCRAWL_PYTHON", "/nowhere/python")]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(
+        text(&o.stderr).contains("error: can't run /nowhere/python"),
+        "{}",
+        text(&o.stderr)
+    );
+    // Ctrl-C (here to mccrawl alone, so the script runs on to its end) stops after the script.
+    let mut c = command(&["judge", "a"]);
+    c.current_dir(&f.root)
+        .env("MCCRAWL_PYTHON", &f.python)
+        .env("FAKE_LOG", &f.log)
+        .env("FAKE_SLEEP", "1")
+        .stderr(Stdio::piped());
+    let mut child = start(&mut c);
+    std::thread::sleep(Duration::from_millis(400));
+    signal(&child, libc::SIGINT);
+    let status = wait(&mut child, Duration::from_secs(5)).expect("still running");
+    assert_eq!(status.code(), Some(1));
+    let stderr = read_all(child.stderr.take());
+    assert!(
+        stderr.contains("error: stopped during ml/score.py"),
+        "{stderr}"
+    );
+    assert_eq!(f.runs().len(), 1, "judge.py ran after a stop");
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
+#[test]
+fn search_asks_search_py_and_shows_its_results() {
+    let f = Fake::new("search");
+    std::fs::write(
+        &f.hits,
+        concat!(
+            r#"{"title": "How Raft elects a leader", "url": "https://raft.dev/", "match": 0.97, "quality": 0.9, "sentence": "A candidate needs a majority."}"#,
+            "\n",
+            r#"{"title": "", "url": "https://x.dev/", "match": null, "quality": 0.25, "sentence": ""}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let o = f.run(&["search", "how does Raft elect a leader"], &[]);
+    let (stdout, stderr) = (text(&o.stdout), text(&o.stderr));
+    assert!(o.status.success(), "{stderr}");
+    assert_eq!(
+        f.runs(),
+        [
+            "ml/search.py query how does Raft elect a leader --index ROOT/mccrawl-data/search -n 10 --by both --json"
+        ]
+    );
+    let want = "   1  How Raft elects a leader\n      match 0.97 · quality 0.90\n      https://raft.dev/\n      \
+                A candidate needs a majority.\n\n   2  https://x.dev/\n      quality 0.25\n      https://x.dev/\n\n";
+    assert_eq!(stdout, want);
+    let banner = format!(
+        "McCrawl {} · search · by meaning and keywords · reranked · in ",
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(
+        stderr.contains(&banner) && !stderr.contains("searching"),
+        "{stderr}"
+    );
+    // Every option reaches search.py; --fast skips the reranker.
+    let o = f.run(
+        &[
+            "search",
+            "EADDRINUSE",
+            "-n",
+            "3",
+            "--by",
+            "keywords",
+            "--fast",
+            "--index",
+            "idx",
+        ],
+        &[],
+    );
+    assert!(o.status.success());
+    assert_eq!(
+        f.runs(),
+        ["ml/search.py query EADDRINUSE --index ROOT/idx -n 3 --by keywords --no-rerank --json"]
+    );
+    assert!(text(&o.stderr).contains("· search · by keywords · fast · in "));
+    assert!(
+        f.run(&["search", "q", "--by", "meaning"], &[])
+            .status
+            .success()
+    );
+    assert!(f.runs()[0].contains(" --by meaning --json"));
+    // No results; results it can't read; a failed search.
+    std::fs::write(&f.hits, "").unwrap();
+    assert_eq!(
+        text(&f.run(&["search", "q"], &[]).stdout),
+        "  nothing found\n"
+    );
+    std::fs::write(&f.hits, "not json\n").unwrap();
+    let o = f.run(&["search", "q"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("error: ml/search.py gave a result McCrawl can't read"));
+    let o = f.run(&["search", "q"], &[("FAKE_EXIT", "1")]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("error: ml/search.py stopped with an error (above)"));
+    f.runs();
+    // Usage errors, before any Python runs.
+    for args in [
+        &["search"][..],
+        &["search", ""],
+        &["search", "q", "-n", "0"],
+        &["search", "q", "--by", "colour"],
+    ] {
+        assert_eq!(f.run(args, &[]).status.code(), Some(2), "{args:?}");
+    }
+    assert!(f.runs().is_empty());
+    std::fs::remove_dir_all(&f.root).ok();
+}
+
 #[test]
 fn crawl_fetches_a_site_and_prints_a_summary() {
     let (addr, agents) = site();
@@ -371,6 +746,7 @@ fn crawl_fetches_a_site_and_prints_a_summary() {
         "3 pages",
         &format!("out     {}", out.display()),
         "pages.jsonl · report.json · 1 WARC file",
+        &format!("next    mccrawl index {}", out.display()),
     ] {
         assert!(stdout.contains(want), "{want:?} missing from:\n{stdout}");
     }
@@ -642,6 +1018,7 @@ fn a_stop_signal_ends_the_crawl_gracefully_and_a_second_quits_at_once() {
     let (stdout, stderr) = (read_all(child.stdout.take()), read_all(child.stderr.take()));
     assert!(status.success(), "{status:?}: {stderr}");
     assert!(stdout.contains("✓ stopped early"), "{stdout}");
+    assert!(!stdout.contains("next "), "{stdout}");
     // One plain progress line at 5 s (the next would come at 10 s).
     assert_eq!(stderr.matches("s  pages ").count(), 1, "{stderr}");
     assert!(stderr.contains("/100000 ("), "{stderr}");
