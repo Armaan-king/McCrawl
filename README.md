@@ -279,17 +279,19 @@ With `--render`, a page that stays empty until its script runs is opened again i
 
 ### Searching a crawl
 
-`ml/search.py` makes a search index from judged crawls and answers questions from it. It finds pages two ways and mixes the two lists: by **meaning** (each page becomes a vector, with the model inside the judge, so "servers agreeing on a leader" finds Raft) and by **keywords** (SQLite's full-text search, so `EADDRINUSE` finds the pages that say it). The 24 December crawl with `--render`, 22,042 pages, took 2 minutes 15 seconds to index on the laptop's GPU; a search takes about 4 seconds, most of it loading the model.
+`ml/search.py` makes a search index from judged crawls and answers questions from it. It finds pages two ways and mixes the two lists: by **meaning** (each page becomes a vector, with the model inside the judge, so "servers agreeing on a leader" finds Raft) and by **keywords** (SQLite's full-text search, so `EADDRINUSE` finds the pages that say it). Copies (the same article on two sites) are shown once. Then a **reranker**, Qwen3-Reranker-0.6B, reads the question together with each of the first 30 pages and is asked whether the page answers it; they are put in order of how sure it is. The 24 December crawl with `--render`, 22,042 pages, took 2 minutes 15 seconds to index on the laptop's GPU.
 
-| | Meaning | Keywords | Both (the default) |
-|---|---:|---:|---:|
-| Questions about ideas (30): relevant pages in the top 5 | 40% | 29% | **41%** |
-| Exact names (6, such as `EADDRINUSE`): pages in the top 5 that contain the name | 13% | 100% | **70%** |
+| | Meaning | Keywords | Both | Both, reranked (the default) |
+|---|---:|---:|---:|---:|
+| Questions about ideas (30): relevant pages in the top 5 | 40% | 29% | 41% | **45%** |
+| Exact names (6, such as `EADDRINUSE`): pages in the top 5 that contain the name | 13% | 100% | 70% | **80%** |
+| Time a search, once the models are loaded | 0.05 s | 0.03 s | 0.07 s | 2 s |
 
 - **Relevant** means a page would help someone who asked, not one that only shares a word. Claude rated each page without knowing which method found it. 10 of the 30 questions were written after a first round, to check a change, which made no difference and was taken out.
 - **Mixing both is the safe choice.** Meaning alone is as good on questions about ideas, but misses exact names.
-- **A crawl can't answer what it didn't fetch.** For 7 of the 30 questions, such as "what is a bloom filter" or "what is a CRDT", no method found a relevant page, and for 4 of them the crawl doesn't seem to have one. It did have a page on WASI threads that "WebAssembly outside the browser" should have found.
-- **The judge's quality only breaks ties.** Mixing the two lists keeps their ranks, not how well each page matched, so weighing quality in let a good page that barely matched overtake the only right answer.
+- **The reranker helps, a little, at a cost.** It gained on both kinds of question (for "memory safety bugs in C", 5 relevant pages in the top 5 instead of 2), and lost a page on a few. It only reorders pages the two lists found, so it can't find a page they missed, and it takes 2 seconds a search on the laptop's GPU. `--no-rerank` skips it.
+- **A crawl can't answer what it didn't fetch.** For 5 of the 30 questions, such as "what is a bloom filter" or "what is a CRDT", no method found a relevant page, and for 4 of them the crawl doesn't seem to have one.
+- **The judge's quality only breaks ties** in the mixed list. Mixing keeps ranks, not how well each page matched, so weighing quality in let a good page that barely matched overtake the only right answer.
 
 ## Using it
 
@@ -338,7 +340,10 @@ uv run --with warcio python tests/warc_check.py ~/mccrawl-data/run-<id>
 .venv/bin/python ml/search.py index ~/mccrawl-data/run-<id> ~/mccrawl-data/run-<other-id>
 .venv/bin/python ml/search.py query "how does Raft elect a leader"
 .venv/bin/python ml/search.py query "EADDRINUSE" -n 5 --by keywords    # or --by meaning
+.venv/bin/python ml/search.py query "how does Raft elect a leader" --no-rerank   # faster, without the reranker
 ```
+
+The first search downloads the reranker, Qwen3-Reranker-0.6B (1.2 GB, Apache 2.0), from Hugging Face.
 
 A crawl writes `crawl-NNNNN.warc.gz` (the pages), `pages.jsonl` (one row per fetch: title, text, links, fingerprints) and `report.json` (the numbers above) to `~/mccrawl-data/` unless `--out` says otherwise. Ctrl-C stops it gracefully, saves everything and prints the command that carries it on; a second Ctrl-C quits at once, back to the last save. `--theme mocha` switches the colors.
 

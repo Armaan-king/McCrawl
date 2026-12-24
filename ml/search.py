@@ -1,7 +1,8 @@
-"""Searches judged crawls by meaning and by keywords.
+"""Searches judged crawls by meaning and by keywords, and puts the best answers first.
 
     .venv/bin/python ml/search.py index CRAWL_DIR [CRAWL_DIR ...] [--out DIR]
     .venv/bin/python ml/search.py query "how does Raft elect a leader" [--index DIR] [-n 10] [--by both]
+                                        [--no-rerank]
 
 index reads each crawl's scored.jsonl and judged.jsonl (see ml/harvest.py for how a crawl is judged) and
 writes two files to DIR (default ~/mccrawl-data/search), replacing the ones there:
@@ -17,6 +18,12 @@ merges them by reciprocal rank fusion: a page gets 1 / (60 + rank) from each lis
 equally well come in the judge's order, the better page first; every result shows its quality (the judge's
 p) and the sentence that best matches the question. Quality orders only ties: fusion keeps ranks, not how
 much better a page matched, so a weight on quality would let a good page that matches poorly overtake.
+
+A page that shares at least half its 5-word phrases with one ranked above it is a copy (the same article on
+two sites, the same docs page in two manuals) and is left out. Then the reranker, Qwen3-Reranker-0.6B, reads
+the question with each of the first 30 pages (its title and first 4,000 characters) and is asked whether the
+page answers it; those 30 are put in order of how sure it is of "yes", shown as "match". --no-rerank skips
+that step, and the model.
 """
 import argparse
 import hashlib
@@ -29,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from transformers import AutoModelForSequenceClassification, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
 
 from score import MODEL, REVISION
 
@@ -39,6 +46,18 @@ TOKENS = 512    # read per page
 POOL = 100      # candidates from each list
 K = 60          # the fusion constant: rank 1 gets 1/61, rank 100 1/160
 TITLE = 5.0     # a title word weighs this many text words
+COPY = 0.5      # two pages sharing this share of their 5-word phrases are copies
+RERANKER = "Qwen/Qwen3-Reranker-0.6B"
+RERANKER_REVISION = "e61197ed45024b0ed8a2d74b80b4d909f1255473"
+RERANK = 30     # the first pages the reranker puts in order
+PAGE_CHARS = 4000   # of each page the reranker reads (about 1,000 tokens)
+QUESTION_CHARS = 1000
+# The reranker's prompt, from its model card: it answers "yes" or "no".
+ASKED = ('<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct '
+         'provided. Note that the answer can only be "yes" or "no".<|im_end|>\n<|im_start|>user\n'
+         '<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: ')
+DOCUMENT = "\n<Document>: "
+ANSWER = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
 # Words left out of the keyword search and of picking the sentence to show: on almost every page.
 COMMON = set("a an and are as at be by can do does for from has have how i in is it its not of on or that the this to "
              "was what when where which who why will with you your".split())
@@ -156,8 +175,55 @@ def fuse(lists, p):
     return sorted(fused.items(), key=lambda f: (-f[1], -p[f[0]]))
 
 
-def search(question, con, V, enc, n=10, by="both"):
-    """The best n pages for the question: [{url, host, title, text, p, score}], best first."""
+def phrases(text):
+    """The text's 5-word phrases (of its first 3,000 words), to tell copies."""
+    w = re.findall(r"\w+", text.lower())[:3000]
+    return {" ".join(w[i:i + 5]) for i in range(max(1, len(w) - 4))}
+
+
+def distinct(ids, texts, wanted):
+    """The first `wanted` of these row ids, in order, leaving out a page that shares at least COPY of its
+    5-word phrases with one kept before it."""
+    kept, seen = [], []
+    for i in ids:
+        s = phrases(texts[i])
+        if all(len(s & t) < COPY * len(s | t) for t in seen):
+            kept.append(i)
+            seen.append(s)
+            if len(kept) == wanted:
+                break
+    return kept
+
+
+def reranker():
+    """Qwen3-Reranker-0.6B, on the GPU (in half precision) if there is one."""
+    tok = AutoTokenizer.from_pretrained(RERANKER, revision=RERANKER_REVISION)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    model = AutoModelForCausalLM.from_pretrained(RERANKER, revision=RERANKER_REVISION,
+                                                 dtype=torch.float16 if device == "cuda" else torch.float32)
+    return tok, model.to(device).eval(), device
+
+
+def rerank(question, docs, rr):
+    """For each document, how sure the reranker is that it answers the question: P("yes"), from 0 to 1.
+    One document at a time: batches need padding, and were slower on a laptop GPU (2.8 s for 30 pages in
+    sixes, 2.0 s one by one)."""
+    tok, model, device = rr
+    tail = tok(ANSWER, add_special_tokens=False)["input_ids"]
+    no, yes = tok.convert_tokens_to_ids("no"), tok.convert_tokens_to_ids("yes")
+    out = []
+    with torch.inference_mode():
+        for d in docs:
+            ids = tok(f"{ASKED}{question[:QUESTION_CHARS]}{DOCUMENT}{d[:PAGE_CHARS]}", add_special_tokens=False)
+            last = model.model(torch.tensor([ids["input_ids"] + tail], device=device)).last_hidden_state[0, -1]
+            odds = model.lm_head(last)[[no, yes]].float()  # only the next word's odds are needed
+            out.append(torch.softmax(odds, dim=-1)[1].item())
+    return out
+
+
+def search(question, con, V, enc, n=10, by="both", rr=None):
+    """The best n pages for the question: [{url, host, title, text, p, score, match}], best first. `match` is
+    the reranker's P("yes") for the first RERANK pages, None without a reranker (rr) and after them."""
     lists = []
     if by in ("both", "meaning"):
         lists.append(by_meaning(question, V, enc))
@@ -167,8 +233,16 @@ def search(question, con, V, enc, n=10, by="both"):
     for i in {i for ranked in lists for i in ranked}:
         url, host, title, text, p = con.execute("select url, host, title, text, p from pages where rowid = ?",
                                                 (i,)).fetchone()
-        rows[i] = {"url": url, "host": host, "title": title, "text": text, "p": p}
-    return [rows[i] | {"score": score} for i, score in fuse(lists, {i: r["p"] for i, r in rows.items()})[:n]]
+        rows[i] = {"url": url, "host": host, "title": title, "text": text, "p": p, "match": None}
+    fused = fuse(lists, {i: r["p"] for i, r in rows.items()})
+    score = dict(fused)
+    order = distinct([i for i, _ in fused], {i: r["text"] for i, r in rows.items()}, max(n, RERANK) if rr else n)
+    if rr and order:
+        top = order[:RERANK]
+        for i, m in zip(top, rerank(question, [f"{rows[i]['title']}\n{rows[i]['text']}" for i in top], rr)):
+            rows[i]["match"] = m
+        order = sorted(top, key=lambda i: -rows[i]["match"]) + order[RERANK:]  # stable: ties keep their order
+    return [rows[i] | {"score": score[i]} for i in order[:n]]
 
 
 def sentence(text, question, width=240):
@@ -191,17 +265,20 @@ def main():
     q.add_argument("--index", type=Path, default=INDEX)
     q.add_argument("-n", type=int, default=10, help="results to show (default 10)")
     q.add_argument("--by", choices=["both", "meaning", "keywords"], default="both")
+    q.add_argument("--no-rerank", action="store_true", help="leave the order as merged, without the reranker")
     a = ap.parse_args()
     if a.command == "index":
         return index(a.crawls, a.out)
     if a.n < 1:
         sys.exit("-n must be at least 1")
     con, V = open_index(a.index)
-    results = search(a.question, con, V, encoder() if a.by != "keywords" else None, a.n, a.by)
+    results = search(a.question, con, V, encoder() if a.by != "keywords" else None, a.n, a.by,
+                     None if a.no_rerank else reranker())
     if not results:
         print("nothing found")
     for rank, r in enumerate(results, 1):
-        print(f"{rank:2}. {r['title'] or r['url']}  · quality {r['p']:.2f}")
+        match = "" if r["match"] is None else f"  · match {r['match']:.2f}"
+        print(f"{rank:2}. {r['title'] or r['url']}{match}  · quality {r['p']:.2f}")
         print(f"    {r['url']}")
         print(f"    {sentence(r['text'], a.question)}\n")
 
