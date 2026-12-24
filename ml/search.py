@@ -31,14 +31,24 @@ import json
 import re
 import sqlite3
 import sys
+import warnings
 from collections import defaultdict
 from pathlib import Path
 
-import numpy as np
-import torch
-from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer
+# The libraries' chatter, so a search prints only its results: urllib3's note that it can't use SOCKS
+# proxies (none are used), the "Loading weights" bars, and notes the Hugging Face Hub sends. Errors still show.
+warnings.filterwarnings("ignore", message="SOCKS support")
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+from huggingface_hub.utils import logging as hub_logging  # noqa: E402
+from transformers import AutoModelForCausalLM, AutoModelForSequenceClassification, AutoTokenizer  # noqa: E402
+from transformers.utils import logging as transformers_logging  # noqa: E402
 
-from score import MODEL, REVISION
+from score import MODEL, REVISION  # noqa: E402
+
+hub_logging.set_verbosity_error()
+transformers_logging.set_verbosity_error()
+transformers_logging.disable_progress_bar()
 
 INDEX = Path.home() / "mccrawl-data" / "search"
 ASK = "Represent this sentence for searching relevant passages: "  # arctic-embed's prefix for questions

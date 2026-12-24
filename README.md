@@ -8,7 +8,7 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** parts 1 to 4 are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), and [pages that need JavaScript](#pages-that-need-javascript). Part 5, [searching a crawl](#searching-a-crawl), is being built. 286 tests. Results are [below](#results).
+> **Status:** all five parts are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), [pages that need JavaScript](#pages-that-need-javascript), and [searching a crawl](#searching-a-crawl). 286 tests. Results are [below](#results).
 
 ## How it works
 
@@ -365,7 +365,7 @@ flowchart LR
     SP2["2 · Scale out<br/>split the crawl, survive<br/>crashes, to-do list on disk<br/>(done)"]:::done
     SP3["3 · Smart crawling (ML)<br/>guess which links lead<br/>to good pages<br/>(done)"]:::done
     SP4["4 · JavaScript sites<br/>render pages that need<br/>a real browser<br/>(done)"]:::done
-    SP5["5 · Search<br/>rate page quality, search<br/>the crawl by meaning"]
+    SP5["5 · Search<br/>by meaning and keywords,<br/>reranked<br/>(done)"]:::done
     SP1 --> SP2 --> SP3 --> SP4 --> SP5
 
     classDef done fill:#d4edda,stroke:#28a745,color:#000
