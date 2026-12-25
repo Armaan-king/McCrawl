@@ -655,3 +655,7 @@ seeds/      the starting sites for the real crawl
 ml/         Python: the judge, the link guesser, comparing crawls, and search
 assets/     the pictures and videos in this README, and record.py, which records the videos
 ```
+
+## License
+
+McCrawl is under the [Apache 2.0 license](LICENSE). The models it uses have their own licenses, listed in [How it works](#from-starting-sites-to-answers).
