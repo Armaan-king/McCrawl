@@ -174,11 +174,11 @@ flowchart LR
 | Part | What it does | Made with |
 |---|---|---|
 | **Crawler** | Fetches from thousands of sites at once, one download at a time per site, `robots.txt` obeyed | Rust: `tokio`, `reqwest`, `lol_html` |
-| **Link guesser** | Scores every link from its words and its URL before it is fetched; the likeliest go first | A small network on `potion-base-8M` word vectors, about 0.1 ms a link, inside the crawler |
+| **Link guesser** | Scores every link from its words and its URL before it is fetched; the likeliest go first | A small network on [potion-base-8M](https://huggingface.co/minishlab/potion-base-8M) word vectors (MIT), about 0.1 ms a link, inside the crawler |
 | **Renderer** | Opens again the pages that stay empty until their JavaScript runs | Headless Chromium, through `chromiumoxide` |
-| **Judge** | Gives every saved page its chance of being good | The FineWeb-Edu encoder, with a head trained on 700 hand-rated pages |
+| **Judge** | Gives every saved page its chance of being good | The encoder of the [FineWeb-Edu classifier](https://huggingface.co/HuggingFaceFW/fineweb-edu-classifier) (Apache 2.0, built on [arctic-embed-m](https://huggingface.co/Snowflake/snowflake-arctic-embed-m)), with a head trained on 700 hand-rated pages |
 | **Index** | Keeps every page's words and meaning side by side | SQLite full-text search, and vectors from the judge's encoder |
-| **Search** | Mixes the two lists, leaves out copies, and reranks the top 30 | Reciprocal rank fusion, Qwen3-Reranker-0.6B |
+| **Search** | Mixes the two lists, leaves out copies, and reranks the top 30 | Reciprocal rank fusion, [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) (Apache 2.0) |
 
 ### Inside the crawler
 
@@ -526,7 +526,7 @@ mccrawl search "how does Raft elect a leader" --fast                  # without 
 mccrawl search "how does Raft elect a leader" --index ~/mccrawl-data/my-index
 ```
 
-A page in several crawls is kept once, from the crawl given last. Each result shows its **match** (how sure the reranker is that the page answers: green from 0.7, yellow from 0.3, red below), its **quality** (the judge's p), its address and the sentence that matches best. The first search downloads the reranker, Qwen3-Reranker-0.6B (1.2 GB, Apache 2.0), from Hugging Face.
+A page in several crawls is kept once, from the crawl given last. Each result shows its **match** (how sure the reranker is that the page answers: green from 0.7, yellow from 0.3, red below), its **quality** (the judge's p), its address and the sentence that matches best. The first search downloads the reranker, [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) (1.2 GB, Apache 2.0), from Hugging Face.
 
 ### Run the tests
 
