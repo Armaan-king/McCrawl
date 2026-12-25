@@ -1,6 +1,30 @@
-# McCrawl
+<div align="center">
+  <h1>McCrawl</h1>
+  <p><strong>A fast, polite web crawler that learns which links are worth following, then answers questions from what it found.</strong></p>
+  <p>Rust crawler · Learned link guesser · JavaScript rendering · Search by meaning and keywords</p>
+  <p>
+    <a href="#see-it-run">See it run</a> ·
+    <a href="#get-started">Get started</a> ·
+    <a href="#how-it-works">How it works</a> ·
+    <a href="#results">Results</a> ·
+    <a href="#commands">Commands</a>
+  </p>
+  <a href="assets/search.mp4"><img src="assets/search.gif" width="820" alt="mccrawl search answering why futures need to be pinned in Rust: a post on pin projections, the Rust RFC on Pin and the Async Book come first, each with its match, quality, address and best sentence"></a>
+  <p><sub>A question asked of a 30,000-fetch crawl. Click for the video.</sub></p>
+</div>
 
-McCrawl is a **web crawler**: a program that starts from a few web pages, follows their links, and downloads pages from across the web. The crawler is written in Rust, for speed. Later parts add Python machine learning (ML), first to choose which pages are worth downloading first, then to search what was downloaded.
+McCrawl starts from a list of websites, follows their links out across the web, and saves the pages it finds. Three models make it more than a downloader:
+- a **link guesser** inside the crawler picks the links most likely to lead to good pages, so those are fetched first;
+- a **judge** gives every saved page a chance, from 0 to 1, that it is good;
+- **search** answers plain-English questions from the good pages.
+
+The crawler is written in Rust, for speed, and runs the guesser itself. The judge and search are Python.
+
+<p align="center"><sub>ONE LAPTOP, ONE HOME CONNECTION, 25 DECEMBER 2026</sub></p>
+
+| 3 min 51 s | 67 in 100 | 15,553 | 22,540 |
+|:---:|:---:|:---:|:---:|
+| for 30,000 fetches | fetches gave a good page, against 21 in link order | sites reached from 163 starting ones | pages to search, by meaning and by keywords |
 
 What it is built to do well:
 - **Fast:** download from thousands of websites at the same time, on one laptop.
@@ -8,11 +32,155 @@ What it is built to do well:
 - **No repeats:** skip URLs it has already seen, and spot pages that are copies or near-copies of each other.
 - **Standard output:** save pages as WARC files, the format web archives use.
 
-> **Status:** all five parts are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), [pages that need JavaScript](#pages-that-need-javascript), and [searching a crawl](#searching-a-crawl). 292 tests. Results are [below](#results), and every command is in [Commands](#commands).
+> **Status:** all five parts are done: the core crawler, [splitting a crawl between processes](#splitting-a-crawl-between-processes) and [resuming it](#saving-and-resuming), [choosing good links first](#choosing-good-links-first), [pages that need JavaScript](#pages-that-need-javascript), and [searching a crawl](#searching-a-crawl). 292 tests.
+
+## Explore
+
+[See it run](#see-it-run) · [Get started](#get-started) · [How it works](#how-it-works) · [Results](#results) · [Commands](#commands) · [The plan](#the-plan) · [Folders](#folders)
+
+## See it run
+
+Three commands take you from a list of sites to answers: crawl, index, search. Every picture below is from a real run on the laptop; the two animations open a video.
+
+### 1. Crawl
+
+```sh
+mccrawl crawl --seeds seeds/technical.txt --budget 30000 --render --out ~/mccrawl-data/final
+```
+
+Give it a file of starting sites and a budget of fetches. While it runs, the dashboard shows:
+- **pages** fetched and how fast, and how quickly sites answer (p50 is the median, p99 the slowest 1%);
+- **slots:** the downloads running at once;
+- **hosts:** the sites found, and the URLs waiting;
+- **answers by kind:** 2xx is a page, 3xx a redirect, 4xx a refusal or a missing page, 5xx a server error.
+
+Ctrl-C stops it gracefully, and `--resume` carries it on.
+
+<img src="assets/crawl.jpg" width="720" alt="The live crawl dashboard: 20,393 of 30,000 pages, 155 pages a second, 13,057 hosts and 293,851 URLs queued, with bars for the answers by status">
+
+*A real crawl of the 163 sites in [`seeds/technical.txt`](seeds/technical.txt), 2 min 39 s in: 20,393 of 30,000 fetches, 155 pages a second, 13,057 sites found and 293,851 URLs waiting.*
+
+[![The dashboard live during mccrawl bench, against the fake web built into McCrawl](assets/bench.gif)](assets/bench.mp4)
+
+*Watch the same dashboard live, in `mccrawl bench`. That's McCrawl's built-in fake web: 10,000 sites on this machine, under the real politeness rules (1 second between requests to a site). With 1,024 slots it fetches about 5,000 pages a second.*
+
+### 2. Judge and index
+
+```sh
+mccrawl index ~/mccrawl-data/final
+```
+
+The crawl ends by printing this command. `index` first judges every page:
+- it pulls out each page's main text;
+- it leaves out copies, very short pages and pages not in English;
+- the judge gives each of the rest its chance of being good.
+
+Then it reads the pages for their meaning and their words, into `~/mccrawl-data/search`.
+
+<img src="assets/index.jpg" width="720" alt="The end of the crawl, 29,756 pages in 3 minutes 51, then mccrawl index: 22,611 pages judged, 89% good, and 22,540 indexed">
+
+*The end of the crawl above, then its index: 24,319 pages read, 22,611 judged (89% good) and 22,540 indexed. This took 28 minutes on the laptop's GPU: 9 to pull out the text, 17 to judge and 2 to index. The judge reads up to 2,040 tokens of every page; the index reads 512.*
+
+### 3. Search
+
+```sh
+mccrawl search "how does the borrow checker prevent data races"
+```
+
+<img src="assets/search-borrow.jpg" width="720" alt="Search results for how does the borrow checker prevent data races: posts from Niko Matsakis's blog, the Rust blog and the Rust compiler guide, each with match and quality">
+
+Each result shows:
+- its rank and title;
+- **match:** how sure the reranker is that the page answers (green from 0.7, yellow from 0.3, red below);
+- **quality:** the judge's chance that the page is good;
+- the page's address and the sentence that matches best.
+
+`--fast` skips the reranker, which is much faster. `--by keywords` is best for exact names such as `EADDRINUSE`. The first search downloads the reranker, which is 1.2 GB.
+
+### 4. Compare crawls
+
+```sh
+mccrawl compare ~/mccrawl-data/step8/known-guesser ~/mccrawl-data/final
+```
+
+`compare` judges the crawls if they need it, then puts them side by side at the same number of fetches. It gives good pages per 100 fetches for every block of 1,000, then the totals. Here, the crawl above against the first guesser's crawl of the same 163 sites, three days earlier:
+
+| | First guesser, 22 Dec | Retrained guesser and `--render`, 25 Dec |
+|---|---:|---:|
+| Good pages per 100 fetches | 58.2 | **67.2** |
+| Good pages | 17,450 | **20,141** |
+| Sites with a good page | 1,584 | 1,738 |
+| Good pages from rendered pages | 0 | 65 |
+| Time | 8 min 50 s | 3 min 51 s |
+
+- **These are sites the retrained guesser knows.** It learned partly from the 22 December crawl. On sites it had never seen, it gets 63.8 ([below](#choosing-good-links-first)).
+- **The time is mostly the sites, not the crawler.** On the 25th they answered in 0.47 s (median) against 1.13 s, and the 22nd had two network outages.
+
+<details>
+<summary><strong>About the pictures</strong></summary>
+
+The two animations were recorded from real runs with [`assets/record.py`](assets/record.py). It runs a command in a pseudo-terminal, keeps every screen it draws, and turns them into a video and a GIF in McCrawl's own colors. Pauses longer than 1–2 seconds are shortened, so the search looks quicker than the 6 seconds it took, models loading included.
+- The search ran on the index above.
+- The bench ran on the fake web, so no real site saw it.
+
+The still pictures are screenshots of a terminal during the 25 December run.
+
+</details>
+
+## Get started
+
+### Set up once
+
+```sh
+cargo build --release                                                  # the crawler
+python3 -m venv .venv && .venv/bin/pip install -r ml/requirements.txt  # the Python half: judge, guesser, search
+mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/mccrawl" ~/.local/bin/mccrawl   # `mccrawl` from anywhere
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc              # only if ~/.local/bin isn't on your PATH yet
+echo 'export MCCRAWL_CONTACT=https://example.com/about-my-crawler' >> ~/.bashrc  # your page or email: every site you crawl sees it
+sudo pacman -S chromium                                                # only for --render (or your system's package manager)
+```
+
+Then open a new terminal, or run `source ~/.bashrc`. The link follows every `cargo build --release`.
+
+The trained judge and link guesser are not in the repository yet: they are kept in `data/` and `~/mccrawl-data/guesser`. On a fresh copy, crawl with `--breadth-first`; judging, comparing and searching need the judge.
+
+### Crawl, then search
+
+```sh
+mccrawl crawl --seeds seeds/technical.txt --budget 30000
+mccrawl index ~/mccrawl-data/run-<id>              # the crawl's folder, which the crawl prints at the end
+mccrawl search "how does Raft elect a leader"
+```
+
+`index` judges the crawl first if it hasn't been judged yet, so these three are all it takes. Every other command and option is in [Commands](#commands).
 
 ## How it works
 
-### The big picture
+### From starting sites to answers
+
+```mermaid
+flowchart LR
+    S(["Starting sites"]) --> C["Crawler<br/>fetches politely;<br/>the guesser picks<br/>the next link"]
+    C -- "a page empty until<br/>its JavaScript runs" --> R["Headless<br/>Chromium"]
+    R -- "what it showed" --> C
+    C --> A[("Web archive<br/>pages.jsonl")]
+    A --> J["Judge<br/>each page's chance<br/>of being good"]
+    J --> I[("Search index<br/>words + meaning")]
+    I --> Q["Search<br/>two lists mixed,<br/>copies left out,<br/>reranked"]
+    J -.->|taught| G["Link guesser"]
+    G -.->|runs inside| C
+```
+
+| Part | What it does | Made with |
+|---|---|---|
+| **Crawler** | Fetches from thousands of sites at once, one download at a time per site, `robots.txt` obeyed | Rust: `tokio`, `reqwest`, `lol_html` |
+| **Link guesser** | Scores every link from its words and its URL before it is fetched; the likeliest go first | A small network on `potion-base-8M` word vectors, about 0.1 ms a link, inside the crawler |
+| **Renderer** | Opens again the pages that stay empty until their JavaScript runs | Headless Chromium, through `chromiumoxide` |
+| **Judge** | Gives every saved page its chance of being good | The FineWeb-Edu encoder, with a head trained on 700 hand-rated pages |
+| **Index** | Keeps every page's words and meaning side by side | SQLite full-text search, and vectors from the judge's encoder |
+| **Search** | Mixes the two lists, leaves out copies, and reranks the top 30 | Reciprocal rank fusion, Qwen3-Reranker-0.6B |
+
+### Inside the crawler
 
 ```mermaid
 flowchart LR
@@ -295,32 +463,9 @@ With `--render`, a page that stays empty until its script runs is opened again i
 
 ## Commands
 
-Everything is one command, `mccrawl`. The `seeds/` paths below are relative to the project folder.
+Everything is one command, `mccrawl`; setting it up is in [Get started](#get-started). The `seeds/` paths below are relative to the project folder.
 
-### Set up once
-
-```sh
-cargo build --release                                                  # the crawler
-python3 -m venv .venv && .venv/bin/pip install -r ml/requirements.txt  # the Python half: judge, guesser, search
-mkdir -p ~/.local/bin && ln -sf "$PWD/target/release/mccrawl" ~/.local/bin/mccrawl   # `mccrawl` from anywhere
-echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc              # only if ~/.local/bin isn't on your PATH yet
-echo 'export MCCRAWL_CONTACT=https://example.com/about-my-crawler' >> ~/.bashrc  # your page or email: every site you crawl sees it
-sudo pacman -S chromium                                                # only for --render (or your system's package manager)
-```
-
-Then open a new terminal, or run `source ~/.bashrc`. The link follows every `cargo build --release`.
-
-The trained judge and link guesser are not in the repository yet: they are kept in `data/` and `~/mccrawl-data/guesser`. On a fresh copy, crawl with `--breadth-first`; judging, comparing and searching need the judge.
-
-### Crawl, then search
-
-```sh
-mccrawl crawl --seeds seeds/technical.txt --budget 30000
-mccrawl index ~/mccrawl-data/run-<id>              # the crawl's folder, which the crawl prints at the end
-mccrawl search "how does Raft elect a leader"
-```
-
-`index` judges the crawl first if it hasn't been judged yet, so these three are all it takes.
+<img src="assets/help.jpg" width="720" alt="mccrawl --help: the commands crawl, judge, compare, index, search, mockweb and bench, the options, and four examples">
 
 ### Crawl
 
@@ -508,4 +653,5 @@ src/        the crawler's code, one file per box above
 tests/      the tests, one file per code file
 seeds/      the starting sites for the real crawl
 ml/         Python: the judge, the link guesser, comparing crawls, and search
+assets/     the pictures and videos in this README, and record.py, which records the videos
 ```
