@@ -142,7 +142,14 @@ sudo pacman -S chromium                                                # only fo
 
 Then open a new terminal, or run `source ~/.bashrc`. The link follows every `cargo build --release`.
 
-The trained judge and link guesser are not in the repository yet: they are kept in `data/` and `~/mccrawl-data/guesser`. On a fresh copy, crawl with `--breadth-first`; judging, comparing and searching need the judge.
+Then the trained judge and link guesser, from [Hugging Face](https://huggingface.co/Armaan-king/mccrawl-models):
+
+```sh
+.venv/bin/hf download Armaan-king/mccrawl-models judge.npz --local-dir data                      # the judge
+.venv/bin/hf download Armaan-king/mccrawl-models --include "guesser/*" --local-dir ~/mccrawl-data  # the link guesser
+```
+
+The pages they learned from are a dataset, [mccrawl-ratings](https://huggingface.co/datasets/Armaan-king/mccrawl-ratings): 888 pages rated from 0 to 3 by a person and by Claude, given by address.
 
 ### Crawl, then search
 
@@ -549,7 +556,7 @@ A bench run leaves several GB of pages in `~/mccrawl-data/bench-<time>`: delete 
 
 ### Train the judge and the guesser again
 
-In the order part 3 was built, with the Python scripts themselves: these are rare research steps. This needs the hand ratings in `data/`, which stay on your computer.
+In the order part 3 was built, with the Python scripts themselves: these are rare research steps. This needs the crawled pages and the ratings in `data/`, which stay on your computer. The ratings, without the pages' text, are also [on Hugging Face](https://huggingface.co/datasets/Armaan-king/mccrawl-ratings).
 
 ```sh
 # 1. Score saved pages (newest crawl first), then rate 300 of them by hand, 0 to 3, by ml/rubric.md
