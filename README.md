@@ -77,9 +77,9 @@ The crawl ends by printing this command. `index` first judges every page:
 
 Then it reads the pages for their meaning and their words, into `~/mccrawl-data/search`.
 
-<img src="assets/index.jpg" width="720" alt="The end of the crawl, 29,756 pages in 3 minutes 51, then mccrawl index: 22,611 pages judged, 89% good, and 22,540 indexed">
+<img src="assets/desktop.jpg" alt="The whole screen: on the left the crawl finishing, 29,756 pages in 3 minutes 51, then mccrawl index judging 22,611 pages, 89% good, and indexing 22,540; on the right mccrawl --help">
 
-*The end of the crawl above, then its index: 24,319 pages read, 22,611 judged (89% good) and 22,540 indexed. This took 28 minutes on the laptop's GPU: 9 to pull out the text, 17 to judge and 2 to index. The judge reads up to 2,040 tokens of every page; the index reads 512.*
+*The whole screen, on CachyOS with niri, Noctalia and kitty. On the left, the end of the crawl above, then its index: 24,319 pages read, 22,611 judged (89% good) and 22,540 indexed. On the right, `mccrawl --help`. The index took 28 minutes on the laptop's GPU: 9 to pull out the text, 17 to judge and 2 to index. The judge reads up to 2,040 tokens of every page; the index reads 512.*
 
 ### 3. Search
 
